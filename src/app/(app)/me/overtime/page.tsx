@@ -34,8 +34,8 @@ export default async function MyOvertimePage({ searchParams }: { searchParams: P
         </form>
       ))}
       <div className="card table-wrap" style={{ marginTop: 12 }}>
-        <table><thead><tr><th><Tx text={"Date"} /></th><th><Tx text={"Time"} /></th><th><Tx text={"Status"} /></th><th><Tx text={"Validated"} /></th></tr></thead><tbody>
-          {rows.map((row) => <tr key={row.id}><td>{row.workDate}</td><td>{row.startTime}–{row.endTime}</td><td><Status value={row.status} /></td><td><Status value={row.compensationStatus} /></td></tr>)}
+        <table><thead><tr><th><Tx text={"Date"} /></th><th><Tx text={"Time"} /></th><th><Tx text={"Day type"} /></th><th><Tx text={"Status"} /></th><th><Tx text={"Validated"} /></th></tr></thead><tbody>
+          {rows.map((row) => <tr key={row.id}><td>{row.workDate}</td><td>{row.startTime}–{row.endTime}</td><td>{row.dayKind.split("+").filter(Boolean).map((kind) => <span key={kind}><Tx text={kind === "NATIONAL" ? "National holiday" : kind === "JOINT" ? "Joint leave" : kind === "COMPANY" ? "Company holiday" : kind === "WEEKEND" ? "Weekend" : "Weekday"} /> </span>)}</td><td><Status value={row.status} /></td><td><Status value={row.compensationStatus} /></td></tr>)}
         </tbody></table>
       </div>
     </div>

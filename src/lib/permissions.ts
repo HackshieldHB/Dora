@@ -300,8 +300,9 @@ export const NAV: NavItem[] = [
   },
 ];
 
-export function visibleNav(permissions: Set<string>, hasEmployee: boolean): NavItem[] {
+export function visibleNav(permissions: Set<string>, hasEmployee: boolean, managesGoals = false): NavItem[] {
   const allow = (item: NavItem) => {
+    if (item.href === "/goals" && !managesGoals) return false;
     if (item.href?.startsWith("/me/") && !hasEmployee) return false;
     if (item.anyPermission) return item.anyPermission.some((permission) => permissions.has(permission));
     if (!item.permission) return true;

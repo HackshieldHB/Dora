@@ -6,10 +6,15 @@ import { hasPerm, type Ctx } from "@/lib/context";
 import { assertDecision } from "@/lib/decision";
 import {
   addDays,
+  allocateValidatedMinutes,
   attendanceCorrectionAllowed,
   compensationAmount,
+  compensationIdr,
   locationCheck,
+  overtimeDayKind,
+  overtimeMinuteSplit,
   overtimeWithinSubmitWindow,
+  ratedOvertimeAmount,
   clockOutIsEarly,
   calendarDays,
   cappedLeaveAllowance,
@@ -29,12 +34,14 @@ import {
   serviceMonths,
   validOvertimeMinutes,
   weekday,
+  resolveAssignee,
+  type OvertimeDayKind,
 } from "@/lib/domain";
+import { publicHolidays } from "@/lib/holidays";
 import { todayJakarta, timeJakarta, yearOf } from "@/lib/format";
 import { employeeWhere, requireCompany } from "./scope";
 import { lockedPeriodForDate } from "./access";
 import { recordAdjustment } from "./payroll";
-import { resolveAssignee } from "@/lib/domain";
 import { commitApproval, planApproval, stageDecision } from "./workflow";
 
 async function ownEmployee(ctx: Ctx) {
@@ -202,12 +209,13 @@ export async function refreshOvertimeForDate(employeeId: string, workDate: strin
   const policy = await prisma.overtimePolicy.findUnique({ where: { companyId: employee.companyId } });
   const attendance = await prisma.attendanceRecord.findUnique({ where: { employeeId_workDate: { employeeId, workDate } } });
   const requests = await prisma.overtimeRequest.findMany({ where: { employeeId, workDate, status: "APPROVED" } });
+  const kindOf = await overtimeKindFor(employeeId, employee.companyId, [workDate, addDays(workDate, 1)]);
   for (const request of requests) {
     if (request.payrollPeriodId) {
       const period = await prisma.payrollPeriod.findUnique({ where: { id: request.payrollPeriodId } });
       if (period?.status === "LOCKED") continue;
     }
-    const result = validOvertimeMinutes({
+    const timing = {
       requestStart: request.startTime,
       requestEnd: request.endTime,
       shiftStart: attendance?.shiftStart || "08:00",
@@ -218,18 +226,93 @@ export async function refreshOvertimeForDate(employeeId: string, workDate: strin
       allowAfter: policy?.allowAfter ?? true,
       roundingMinutes: policy?.roundingMinutes ?? 1,
       maxHoursPerDay: policy?.maxHoursPerDay ?? 0,
-    });
+    };
+    const result = validOvertimeMinutes(timing);
+    const pay = overtimePay(policy, employee.basicSalary, workDate, result.minutes, timing, kindOf);
     await prisma.overtimeRequest.update({
       where: { id: request.id },
       data: {
         validMinutes: result.minutes,
-        compensationIdr: compensationAmount({ validMinutes: result.minutes, basicSalary: employee.basicSalary, hourlyDivisor: policy?.hourlyDivisor ?? 173, multiplier: policy?.multiplier ?? 1.5, payMethod: policy?.payMethod, fixedHourlyRate: policy?.fixedHourlyRate }),
+        compensationIdr: pay.compensationIdr,
         compensationStatus: result.status,
         reviewNote: result.reason,
         reviewedBy: "",
+        dayKind: pay.dayKind,
+        appliedRate: pay.appliedRate,
+        rateDetail: pay.rateDetail,
       },
     });
   }
+}
+
+async function overtimeKindFor(employeeId: string, companyId: string, dates: string[]) {
+  const unique = [...new Set(dates)];
+  const holidays = await prisma.holiday.findMany({ where: { companyId, date: { in: unique } } });
+  const schedules = await prisma.employeeSchedule.findMany({ where: { employeeId } });
+  const official = new Map<string, "NATIONAL" | "JOINT">();
+  for (const year of new Set(unique.map((date) => Number(date.slice(0, 4))))) {
+    for (const day of publicHolidays(year).days) official.set(day.date, day.kind);
+  }
+  const listed = new Set(holidays.map((row) => row.date));
+  return (date: string): OvertimeDayKind => {
+    const officialKind = official.get(date);
+    const onCalendar = listed.has(date);
+    return overtimeDayKind({
+      national: onCalendar && officialKind === "NATIONAL",
+      jointApplied: onCalendar && officialKind === "JOINT",
+      companyHoliday: onCalendar && officialKind !== "NATIONAL" && officialKind !== "JOINT",
+      scheduledWork: schedules.some((row) => Boolean(row.shiftId) && row.dayOfWeek === weekday(date) && scheduleActive(row, date)),
+    });
+  };
+}
+
+function overtimePay(
+  policy: { payMethod: string; fixedHourlyRate: number; hourlyDivisor: number; multiplier: number; weekdayRate: number; weekendRate: number; nationalRate: number; jointRate: number; companyRate: number } | null,
+  basicSalary: number,
+  workDate: string,
+  minutes: number,
+  timing: { requestStart: string; requestEnd: string; shiftStart: string; shiftEnd: string; clockIn: string; clockOut: string; allowBefore: boolean; allowAfter: boolean },
+  kindOf: (date: string) => OvertimeDayKind,
+) {
+  const formula = compensationIdr(minutes, basicSalary, policy?.hourlyDivisor ?? 173, policy?.multiplier ?? 1.5);
+  const method = policy?.payMethod === "DAY_RATE" || policy?.payMethod === "FIXED_HOURLY" ? policy.payMethod : "FORMULA";
+  if (method !== "DAY_RATE") {
+    const amount = compensationAmount({
+      validMinutes: minutes,
+      basicSalary,
+      hourlyDivisor: policy?.hourlyDivisor ?? 173,
+      multiplier: policy?.multiplier ?? 1.5,
+      payMethod: method,
+      fixedHourlyRate: policy?.fixedHourlyRate,
+    });
+    const hourly = method === "FIXED_HOURLY" ? policy?.fixedHourlyRate ?? 0 : 0;
+    return {
+      compensationIdr: amount,
+      dayKind: kindOf(workDate),
+      appliedRate: hourly,
+      rateDetail: method === "FIXED_HOURLY" && amount > Math.round((minutes / 60) * hourly) ? "FIXED_HOURLY; formula minimum applied" : method,
+    };
+  }
+  const split = overtimeMinuteSplit(timing);
+  const parts = allocateValidatedMinutes(minutes, split.first, split.second);
+  const segments = [
+    { date: workDate, minutes: parts.first },
+    ...(parts.second > 0 ? [{ date: addDays(workDate, 1), minutes: parts.second }] : []),
+  ].filter((segment) => segment.minutes > 0);
+  const rated = segments.map((segment) => {
+    const kind = kindOf(segment.date);
+    const rate = kind === "WEEKDAY" ? policy?.weekdayRate ?? 0 : kind === "WEEKEND" ? policy?.weekendRate ?? 0 : kind === "NATIONAL" ? policy?.nationalRate ?? 0 : kind === "JOINT" ? policy?.jointRate ?? 0 : policy?.companyRate ?? 0;
+    return { ...segment, kind, rate };
+  });
+  const amount = ratedOvertimeAmount(rated, formula);
+  const nominal = rated.reduce((sum, segment) => sum + (segment.minutes > 0 && segment.rate > 0 ? Math.round((segment.minutes / 60) * segment.rate) : 0), 0);
+  const detail = rated.map((segment) => `${segment.kind} ${segment.minutes} ${segment.rate}`).join("; ");
+  return {
+    compensationIdr: amount,
+    dayKind: rated.map((segment) => segment.kind).join("+") || kindOf(workDate),
+    appliedRate: rated.length === 1 ? rated[0].rate : 0,
+    rateDetail: amount > nominal ? `DAY_RATE ${detail}; formula minimum applied` : `DAY_RATE ${detail}`,
+  };
 }
 
 export async function submitLeave(ctx: Ctx, input: { leaveTypeId: string; startDate: string; endDate: string; halfDay: boolean; halfStart?: string; halfEnd?: string; reason: string; attachment: File | null; cover: "yes" | "no"; coverId?: string; existingId?: string }) {
@@ -582,9 +665,7 @@ export async function submitOvertime(ctx: Ctx, input: { workDate: string; startT
   if (policy && !overtimeWithinSubmitWindow(input.workDate, todayJakarta(), policy.submitLimitEnabled, policy.submitLimitDays)) {
     throw new Error(`Overtime can no longer be submitted because it is past the maximum of ${policy.submitLimitDays} days after the overtime date. Contact HR for more information.`);
   }
-  const schedulesForDate = await prisma.employeeSchedule.findMany({ where: { employeeId: employee.id, dayOfWeek: weekday(input.workDate) }, include: { shift: true } });
-  const schedule = schedulesForDate.find((row) => row.shift && scheduleActive(row, input.workDate));
-  if (!schedule?.shift) throw new Error("There is no shift on that date.");
+  const kindOf = await overtimeKindFor(employee.id, employee.companyId, [input.workDate]);
   const plan = await planApproval({ companyId: employee.companyId, workflowKey: "OVERTIME", requesterId: ctx.userId, employeeId: employee.id, taskModule: "OVERTIME" });
   let assignee = "";
   let managerId = "";
@@ -604,6 +685,8 @@ export async function submitOvertime(ctx: Ctx, input: { workDate: string; startT
       endTime: input.endTime,
       reason: input.reason,
       approverId: assignee,
+      dayKind: kindOf(input.workDate),
+      rateDetail: policy?.payMethod === "DAY_RATE" || policy?.payMethod === "FIXED_HOURLY" ? policy.payMethod : "FORMULA",
     },
   });
   const overtimeAssignees = await commitApproval({ plan, companyId: employee.companyId, workflowKey: "OVERTIME", taskModule: "OVERTIME", subjectId: request.id, requesterId: ctx.userId, employeeId: employee.id, title: `Overtime: ${employee.fullName} ${input.workDate}`, href: "/approvals/pending", fallbackAssigneeId: assignee, fallbackOriginalId: managerId });

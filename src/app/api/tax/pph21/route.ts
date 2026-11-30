@@ -5,7 +5,7 @@ import { getCtx } from "@/lib/context";
 import { audit } from "@/lib/audit";
 import { loadPph21Rows } from "@/server/pph21-table";
 
-const COLUMNS = ["Tax period", "Employee ID", "Employee name", "PTKP", "TER category / method", "Gross income", "PPh 21", "Calculation status"];
+const COLUMNS = ["Tax period", "Employee ID", "Employee name", "PTKP", "TER category / method", "Gross income", "PPh 21", "Company (%)", "Company share", "Employee (%)", "Employee share", "Calculation status"];
 
 export async function GET(request: NextRequest) {
   const ctx = await getCtx();
@@ -15,7 +15,7 @@ export async function GET(request: NextRequest) {
   }
   const params = request.nextUrl.searchParams;
   const rows = await loadPph21Rows(ctx.companyId, { period: params.get("period") || "", employee: params.get("employee") || "", status: params.get("status") || "" });
-  const body = rows.map((row) => [row.period, row.employeeCode, row.name, row.ptkp, row.method, String(row.gross), String(row.pph21), row.status]);
+  const body = rows.map((row) => [row.period, row.employeeCode, row.name, row.ptkp, row.method, String(row.gross), String(row.pph21), String(row.companyPercent), String(row.pphCompany), String(100 - row.companyPercent), String(row.pphEmployee), row.status]);
   await audit(ctx, "report.export", "Report", "pph21", `${rows.length} rows`);
   if (params.get("format") === "pdf") {
     const pdf = await PDFDocument.create();

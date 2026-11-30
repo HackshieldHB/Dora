@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/db";
 import { requireUser } from "@/lib/context";
 import { visibleNav } from "@/lib/permissions";
+import { managesKpis } from "@/server/goals-access";
 import { Shell } from "@/components/shell";
 import { LICENSE_ENFORCED, licenseStatus } from "@/lib/license";
 import { translate } from "@/lib/i18n";
@@ -16,7 +17,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
     : null;
   return (
     <Shell
-      nav={visibleNav(ctx.permissions, Boolean(ctx.employeeId))}
+      nav={visibleNav(ctx.permissions, Boolean(ctx.employeeId), await managesKpis(ctx))}
       user={{ name: ctx.fullName, role: ctx.roleName, company: ctx.companyName, unread, locale: ctx.locale, photo: photo ? `/api/files/${photo.fileId}` : "" }}
       notices={rows.map((row) => ({ id: row.id, title: row.title, body: row.body, href: row.href, time: row.createdAt.toISOString().slice(0, 16).replace("T", " "), read: Boolean(row.readAt) }))}
     >

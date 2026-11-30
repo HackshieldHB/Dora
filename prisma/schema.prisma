@@ -163,7 +163,20 @@ model Position {
   companyId String
   company   Company    @relation(fields: [companyId], references: [id])
   name      String
+  levelId   String?
+  level     PositionLevel? @relation(fields: [levelId], references: [id])
   employees Employee[]
+}
+
+model PositionLevel {
+  id        String     @id @default(cuid())
+  companyId String
+  name      String
+  rank      Int
+  active    Boolean    @default(true)
+  positions Position[]
+  @@unique([companyId, name])
+  @@unique([companyId, rank])
 }
 
 model Employee {
@@ -482,6 +495,11 @@ model OvertimePolicy {
   mealAllowance   Int     @default(0)
   payMethod       String  @default("FORMULA")
   fixedHourlyRate Int     @default(0)
+  weekdayRate     Int     @default(0)
+  weekendRate     Int     @default(0)
+  nationalRate    Int     @default(0)
+  jointRate       Int     @default(0)
+  companyRate     Int     @default(0)
   submitLimitEnabled Boolean @default(false)
   submitLimitDays Int     @default(0)
 }
@@ -501,6 +519,9 @@ model OvertimeRequest {
   validMinutes       Int      @default(0)
   compensationIdr    Int      @default(0)
   compensationStatus String   @default("NOT_READY")
+  dayKind            String   @default("")
+  appliedRate        Int      @default(0)
+  rateDetail         String   @default("")
   reviewNote         String   @default("")
   reviewedBy         String   @default("")
   payrollPeriodId    String   @default("")
@@ -518,6 +539,9 @@ model PayrollComponent {
   calc      String  @default("FIXED")
   amount    Int     @default(0)
   active    Boolean @default(true)
+  scope     String  @default("ALL")
+  levelIds  String  @default("[]")
+  effectiveFrom String @default("")
 }
 
 model PayrollPeriod {
@@ -555,9 +579,29 @@ model PayrollItem {
   deduction    Int           @default(0)
   net          Int           @default(0)
   pph21        Int           @default(0)
+  pphCompanyPercent Int      @default(0)
+  pphCompany   Int           @default(0)
+  pphEmployee  Int           @default(0)
   bpjsEmployee Int           @default(0)
   bpjsEmployer Int           @default(0)
   @@unique([periodId, employeeId])
+}
+
+model TaxShareDefault {
+  companyId      String   @id
+  companyPercent Int      @default(0)
+  effectiveFrom  String   @default("")
+  updatedAt      DateTime @updatedAt
+}
+
+model EmployeeTaxShare {
+  id             String   @id @default(cuid())
+  companyId      String
+  employeeId     String   @unique
+  mode           String   @default("DEFAULT")
+  companyPercent Int      @default(0)
+  effectiveFrom  String   @default("")
+  updatedAt      DateTime @updatedAt
 }
 
 model PayrollAdjustment {
@@ -718,6 +762,7 @@ model Goal {
   current      Float    @default(0)
   startDate    String
   endDate      String
+  assessmentPeriod String @default("")
   status         String   @default("ACTIVE")
   weight         Int      @default(0)
   direction      String   @default("HIGHER")

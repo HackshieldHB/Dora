@@ -9,6 +9,8 @@ const MODULE_PERMISSIONS: [string, string[]][] = [
   ["TIMESHEET", ["attendance.view", "approvals.act"]],
   ["LOAN", ["payroll.view", "payroll.prepare", "approvals.act"]],
   ["REIMBURSEMENT", ["payroll.view", "payroll.prepare", "approvals.act"]],
+  ["KPI", ["approvals.act", "employees.view", "employees.manage"]],
+  ["KPI_EVAL", ["approvals.act", "employees.view", "employees.manage"]],
 ];
 
 export function approvalModules(permissions: { has: (permission: string) => boolean }) {
@@ -26,6 +28,9 @@ export function inApprovalScope(input: {
   employeeId: string;
   scopeIds: Set<string> | null;
 }) {
+  if (input.module === "KPI" || input.module === "KPI_EVAL") {
+    return input.dataScope === "COMPANY" || input.actorId === input.userId || input.assigneeId === input.userId || input.originalAssigneeId === input.userId || input.requesterId === input.userId;
+  }
   if (input.dataScope === "COMPANY") return true;
   if (input.actorId === input.userId || input.assigneeId === input.userId || input.originalAssigneeId === input.userId || input.requesterId === input.userId) return true;
   if (input.module === "PAYROLL" || !input.employeeId || !input.scopeIds) return false;

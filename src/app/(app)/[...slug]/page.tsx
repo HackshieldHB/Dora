@@ -10,8 +10,10 @@ import { formatIdr, currentMonth, formatLongDate, monthBounds, timeJakarta, toda
 import { publicHolidays } from "@/lib/holidays";
 import { ensureNationalHolidays } from "@/server/holidays";
 import { YearCalendar } from "@/components/year-calendar";
+import { OvertimePolicyFields } from "@/components/overtime-policy-fields";
+import { OvertimeBasis } from "@/components/overtime-basis";
 import { permissionLabelList } from "@/lib/permissions";
-import { ruleDiff, ruleForDate } from "@/lib/domain";
+import { kpiAchievement, ruleDiff, ruleForDate, storedTaxShare } from "@/lib/domain";
 import { statutoryRuleLine } from "@/server/payroll";
 import { PermissionGrid } from "@/components/permission-grid";
 import { RoleAccessEditor } from "@/components/role-access-editor";
@@ -22,6 +24,7 @@ import { Banner, PageTitle, Pipeline, Status } from "@/components/ui";
 import { ApprovalHistory } from "@/components/approval-history";
 import { BranchWorkspace } from "@/components/branch-workspace";
 import { OrgWorkspace } from "@/components/org-workspace";
+import { SalaryComponents } from "@/components/salary-components";
 import { PayLines } from "@/components/pay-lines";
 import { PayrollDashboard } from "@/components/payroll-dashboard";
 import { ChoiceButtons } from "@/components/choice-buttons";
@@ -32,13 +35,15 @@ import { Pph21Workspace } from "@/components/pph21-workspace";
 import { bpjsProgram } from "@/lib/bpjs-catalog";
 import { companyParameterChanges, recordedRuleChanges } from "@/lib/rule-changes";
 import { loadPph21Rows } from "@/server/pph21-table";
+import { taxShareState } from "@/server/tax-share";
+import { KpiToggle } from "@/components/kpi-toggle";
 import { AttendancePhoto } from "@/components/attendance-photo";
 
 const STATUS_WORDS = new Set(["ACTIVE", "DRAFT", "PENDING OFFBOARDING", "INACTIVE", "PENDING", "APPROVED", "REJECTED", "RETURNED", "NEEDS_REVISION", "LOCKED", "PROCESSED", "SUBMITTED", "PRESENT", "LATE", "ABSENT", "EARLY", "APPROVED_LEAVE", "MISSING_CLOCK_OUT", "PENDING_REVIEW", "REVIEWED", "NEEDS_CHECK", "DISABLED", "CANCELLED", "CANCELED"]);
 import { LeavePolicyEditor } from "@/components/leave-policy";
 import { ShiftBoard } from "@/components/shift-board";
 import {
-  adjustmentAction, adjustmentPeriodAction, attendancePolicyAction, companyAction, componentAction,
+  adjustmentAction, adjustmentPeriodAction, attendancePolicyAction, companyAction,
   correctionAction, delegationAction, extraAction, finalizeAction, holidayAction, jointHolidayAction, leaveCancelDecisionAction, claimDecisionAction,
   leaveDecisionAction, leaveTypeAction, overtimeDecisionAction, overtimePolicyAction, overtimeReviewAction, deleteShiftAction, deleteScheduleAction,
   payrollDecisionAction, periodAction, platformRuleAction, processAction, profileDecisionAction, offsiteDecisionAction, loanDecisionAction, kpiDecisionAction, kpiEvalDecisionAction, swapDecisionAction, timesheetDecisionAction,
@@ -75,8 +80,8 @@ export default async function ModulePage({ params, searchParams }: { params: Pro
     return <div><PageTitle title="Branch & Work Location" subtitle="A branch is the parent. Each work location belongs to one branch." />{banner}<BranchWorkspace branches={data.branches} locations={data.locations} selectedId={query.branch || ""} canManage={hasPerm(ctx, "organization.manage")} /></div>;
   }
   if ((key === "organization/manage" || key === "organization/departments" || key === "organization/positions" || key === "organization/structure") && data && hasPerm(ctx, "organization.view")) {
-    const tab = key.endsWith("positions") || query.tab === "positions" ? "positions" : key.endsWith("structure") || query.tab === "structure" ? "structure" : "divisions";
-    return <div><PageTitle title="Organization Management" subtitle="Divisions, positions, and the reporting line stay separate. The chart reads the direct supervisor already stored for each person." />{banner}<OrgWorkspace tab={tab} locale={ctx.locale} canManage={hasPerm(ctx, "organization.manage")} departments={data.departments} positions={data.positions} people={data.employees.map((row) => ({ id: row.id, fullName: row.fullName, managerId: row.managerId, department: data.departments.find((item) => item.id === row.departmentId)?.name || "", position: data.positions.find((item) => item.id === row.positionId)?.name || "" }))} /></div>;
+    const tab = key.endsWith("positions") || query.tab === "positions" ? "positions" : key.endsWith("structure") || query.tab === "structure" ? "structure" : query.tab === "levels" ? "levels" : "divisions";
+    return <div><PageTitle title="Organization Management" subtitle="Divisions, positions, and the reporting line stay separate. The chart reads the direct supervisor already stored for each person." />{banner}<OrgWorkspace tab={tab} locale={ctx.locale} canManage={hasPerm(ctx, "organization.manage")} departments={data.departments} levels={data.levels} positions={data.positions.map((row) => ({ id: row.id, name: row.name, levelId: row.levelId || "", levelName: row.level?.name || "", levelActive: row.level?.active ?? true }))} people={data.employees.map((row) => ({ id: row.id, fullName: row.fullName, managerId: row.managerId, department: data.departments.find((item) => item.id === row.departmentId)?.name || "", position: data.positions.find((item) => item.id === row.positionId)?.name || "" }))} /></div>;
   }
   if (key === "attendance" && hasPerm(ctx, "attendance.view")) {
     const today = new Date().toISOString().slice(0, 10);
@@ -179,10 +184,10 @@ async function OvertimeModule({ path, companyId, ctx, banner }: { path: string; 
   if (!hasPerm(ctx, "overtime.view") && !hasPerm(ctx, "overtime.review") && !hasPerm(ctx, "overtime.configure")) return notFound();
   if (path === "overtime/policy") {
     const policy = await prisma.overtimePolicy.findUnique({ where: { companyId } });
-    return <div><PageTitle title="Overtime Policy" subtitle="The hourly divisor and multiplier are company policy fields. They are not a hidden statutory formula." />{banner}<form action={overtimePolicyAction} className="card stack-form"><label><TInput name="allowBefore" type="checkbox" defaultChecked={policy?.allowBefore} /> <Tx text={"Allow request before the shift"} /></label><label><TInput name="allowAfter" type="checkbox" defaultChecked={policy?.allowAfter ?? true} /> <Tx text={"Allow request after the shift"} /></label><label className="field"><Tx text={"Multiplier"} /><TInput name="multiplier" type="number" step="0.1" defaultValue={policy?.multiplier ?? 1.5} /></label><label className="field"><Tx text={"Hourly divisor"} /><TInput name="hourlyDivisor" type="number" defaultValue={policy?.hourlyDivisor ?? 173} /></label><label className="field"><Tx text={"Max hours per day"} /><TInput name="maxHoursPerDay" type="number" step="0.5" defaultValue={policy?.maxHoursPerDay ?? 0} /></label><label className="field"><Tx text={"Meal allowance (Rp)"} /><TInput name="mealAllowance" type="number" min={0} defaultValue={policy?.mealAllowance ?? 0} /></label><p className="hint"><Tx text={"Paid once per approved overtime day, as an earning adjustment. Zero means no meal allowance. The pay formula itself does not change."} /></p><label className="field"><Tx text={"Rounding minutes"} /><TInput name="roundingMinutes" type="number" defaultValue={policy?.roundingMinutes ?? 1} /></label><label className="field"><Tx text={"Fixed hourly overtime (IDR)"} /><TInput name="fixedHourlyRate" type="number" min={0} defaultValue={policy?.fixedHourlyRate ?? 0} /></label><p className="hint"><Tx text={"When an hourly amount is entered, reviewed overtime uses that amount. Zero keeps the existing formula. It is not a statutory overtime formula."} /></p><label><TInput name="submitLimitEnabled" type="checkbox" defaultChecked={policy?.submitLimitEnabled ?? false} /> <Tx text={"Enable an overtime submission limit"} /></label><label className="field"><Tx text={"Maximum days after the overtime date"} /><TInput name="submitLimitDays" type="number" min={0} defaultValue={policy?.submitLimitDays ?? 0} /></label>{hasPerm(ctx, "overtime.configure") ? <button className="btn"><Tx text={"Save policy"} /></button> : null}</form></div>;
+    return <div><PageTitle title="Overtime Policy" subtitle="The hourly divisor and multiplier are company policy fields. They are not a hidden statutory formula." />{banner}<form action={overtimePolicyAction} className="card stack-form"><label><TInput name="allowBefore" type="checkbox" defaultChecked={policy?.allowBefore} /> <Tx text={"Allow request before the shift"} /></label><label><TInput name="allowAfter" type="checkbox" defaultChecked={policy?.allowAfter ?? true} /> <Tx text={"Allow request after the shift"} /></label><OvertimePolicyFields policy={policy} /><label className="field"><Tx text={"Max hours per day"} /><TInput name="maxHoursPerDay" type="number" step="0.5" defaultValue={policy?.maxHoursPerDay ?? 0} /></label><label className="field"><Tx text={"Meal allowance (Rp)"} /><TInput name="mealAllowance" type="number" min={0} defaultValue={policy?.mealAllowance ?? 0} /></label><p className="hint"><Tx text={"Paid once per approved overtime day, as an earning adjustment. Zero means no meal allowance. The pay formula itself does not change."} /></p><label className="field"><Tx text={"Rounding minutes"} /><TInput name="roundingMinutes" type="number" defaultValue={policy?.roundingMinutes ?? 1} /></label><label><TInput name="submitLimitEnabled" type="checkbox" defaultChecked={policy?.submitLimitEnabled ?? false} /> <Tx text={"Enable an overtime submission limit"} /></label><label className="field"><Tx text={"Maximum days after the overtime date"} /><TInput name="submitLimitDays" type="number" min={0} defaultValue={policy?.submitLimitDays ?? 0} /></label>{hasPerm(ctx, "overtime.configure") ? <button className="btn"><Tx text={"Save policy"} /></button> : null}</form></div>;
   }
   const rows = await prisma.overtimeRequest.findMany({ where: { companyId, employee: employeeWhere(ctx), ...(path === "overtime/calculation" ? { status: "APPROVED" } : {}) }, include: { employee: true }, orderBy: { workDate: "desc" } });
-  return <div><PageTitle title={path === "overtime/calculation" ? "Overtime Calculation" : path === "overtime/records" ? "Overtime Records" : path === "overtime/requests" ? "Overtime Requests" : "Overtime Overview"} subtitle={path === "overtime/calculation" ? "HR confirms the payable amount. This does not approve the request again." : "Hours are compared with the actual clock-in and clock-out."} />{banner}<div className="grid">{rows.length === 0 ? <div className="card"><Tx text={"No overtime rows."} /></div> : rows.map((row) => <div key={row.id} className="card"><strong>{row.employee.fullName}</strong> · {row.workDate} · {row.startTime}–{row.endTime}<p><Status value={row.status} /> <Status value={row.compensationStatus} /> · {row.validMinutes} min · {formatIdr(row.compensationIdr)}</p><p>{row.reviewNote}</p>{path === "overtime/calculation" && row.compensationStatus === "PENDING_REVIEW" ? <form action={overtimeReviewAction}><TInput type="hidden" name="id" value={row.id} /><TInput name="note" placeholder="Review note" /><button className="btn"><Tx text={"Mark compensation reviewed"} /></button></form> : null}</div>)}</div></div>;
+  return <div><PageTitle title={path === "overtime/calculation" ? "Overtime Calculation" : path === "overtime/records" ? "Overtime Records" : path === "overtime/requests" ? "Overtime Requests" : "Overtime Overview"} subtitle={path === "overtime/calculation" ? "HR confirms the payable amount. This does not approve the request again." : "Hours are compared with the actual clock-in and clock-out."} />{banner}<div className="grid">{rows.length === 0 ? <div className="card"><Tx text={"No overtime rows."} /></div> : rows.map((row) => <div key={row.id} className="card"><strong>{row.employee.fullName}</strong> · {row.workDate} · {row.startTime}–{row.endTime}<p><Status value={row.status} /> <Status value={row.compensationStatus} /> · {row.validMinutes} min · {formatIdr(row.compensationIdr)}</p><OvertimeBasis rateDetail={row.rateDetail} dayKind={row.dayKind} appliedRate={row.appliedRate} /><p>{row.reviewNote}</p>{path === "overtime/calculation" && row.compensationStatus === "PENDING_REVIEW" ? <form action={overtimeReviewAction}><TInput type="hidden" name="id" value={row.id} /><TInput name="note" placeholder="Review note" /><button className="btn"><Tx text={"Mark compensation reviewed"} /></button></form> : null}</div>)}</div></div>;
 }
 
 function StatutoryNote({ line }: { line: Awaited<ReturnType<typeof statutoryRuleLine>> }) {
@@ -211,8 +216,12 @@ async function PayrollModule({ path, companyId, ctx, query, banner, data }: { pa
   const periods = data?.periods || [];
   const selected = periods.find((period) => period.id === query.period) || periods[0];
   if (path === "payroll/components") {
-    const components = await prisma.payrollComponent.findMany({ where: { companyId } });
-    return <div><PageTitle title="Salary Components" />{banner}<div className="card">{components.length === 0 ? <p className="empty"><Tx text={"No components yet."} /></p> : <div className="table-wrap"><table><thead><tr><th><Tx text={"Name"} /></th><th><Tx text={"Kind"} /></th><th><Tx text={"Calculation"} /></th><th className="num"><Tx text={"Amount"} /></th></tr></thead><tbody>{components.map((row) => <tr key={row.id}><td>{row.name}</td><td><Status value={row.kind} /></td><td>{translate(ctx.locale, row.calc === "PERCENT_BASIC" ? "Percent of basic" : "Fixed")}</td><td className="num">{formatIdr(row.amount)}</td></tr>)}</tbody></table></div>}<form action={componentAction} className="inset"><label className="field"><Tx text={"Name"} /><TInput name="name" placeholder="Component name" required /></label><label className="field"><Tx text={"Kind"} /><select name="kind"><option value="EARNING"><Tx text="Earning" /></option><option value="DEDUCTION"><Tx text="Deduction" /></option></select></label><label className="field"><Tx text={"Calculation"} /><select name="calc"><option value="FIXED"><Tx text="Fixed" /></option><option value="PERCENT_BASIC"><Tx text="Percent of basic" /></option></select></label><label className="field"><Tx text={"Amount"} /><TInput name="amount" type="number" required /></label><button className="btn"><Tx text={"Add component"} /></button></form></div></div>;
+    const [components, levels, people] = await Promise.all([
+      prisma.payrollComponent.findMany({ where: { companyId }, orderBy: { name: "asc" } }),
+      prisma.positionLevel.findMany({ where: { companyId }, orderBy: { rank: "asc" } }),
+      prisma.employee.findMany({ where: { companyId }, select: { position: { select: { levelId: true } } } }),
+    ]);
+    return <div><PageTitle title="Salary Components" subtitle="A component applies to every employee, or only to the job levels selected here. Payroll and salary simulation use the same list." />{banner}<SalaryComponents locale={ctx.locale} levels={levels.map((row) => ({ id: row.id, name: row.name, active: row.active }))} employees={people.map((row) => ({ levelId: row.position?.levelId || "" }))} components={components.map((row) => ({ id: row.id, name: row.name, kind: row.kind, calc: row.calc, amount: row.amount, active: row.active, scope: row.scope, effectiveFrom: row.effectiveFrom, levelIds: (() => { try { const parsed = JSON.parse(row.levelIds) as unknown; return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : []; } catch { return []; } })() }))} /></div>;
   }
   if (path === "payroll/periods") {
     return <div><PageTitle title="Payroll Period" />{banner}<div className="card">{periods.length === 0 ? <p className="empty"><Tx text={"No payroll periods yet."} /></p> : <div className="table-wrap"><table><thead><tr><th><Tx text={"Name"} /></th><th><Tx text={"Kind"} /></th><th><Tx text={"Status"} /></th><th><Tx text={"Payslips"} /></th></tr></thead><tbody>{periods.map((period) => <tr key={period.id}><td>{period.name}</td><td>{translate(ctx.locale, period.kind === "BONUS" ? "Bonus" : period.kind === "THR" ? "THR" : "Regular")}</td><td><Status value={period.status} /></td><td>{translate(ctx.locale, period.payslipPublished ? "Published" : "Not published")}</td></tr>)}</tbody></table></div>}<form action={periodAction} className="inset"><label className="field"><Tx text={"Name"} /><TInput name="name" placeholder="Period name" required /></label><label className="field"><Tx text={"Kind"} /><select name="kind"><option value="REGULAR"><Tx text="Regular" /></option><option>THR</option><option value="BONUS"><Tx text="Bonus" /></option></select></label><label className="field"><Tx text={"Start"} /><TInput name="startDate" type="date" required /></label><label className="field"><Tx text={"End"} /><TInput name="endDate" type="date" required /></label><label className="field"><Tx text={"Cutoff"} /><TInput name="cutoffDate" type="date" required /></label><label className="field"><Tx text={"Pay date"} /><TInput name="payDate" type="date" required /></label><button className="btn"><Tx text={"Create period"} /></button></form></div></div>;
@@ -262,7 +271,7 @@ async function PayrollModule({ path, companyId, ctx, query, banner, data }: { pa
               : selected.status === "LOCKED"
                 ? "This payroll is finished and locked."
                 : "This payroll is still a draft.";
-    return <div><PageTitle title="Payroll Overview" subtitle="A summary of the selected payroll. Pay is changed in Payroll Processing." />{banner}<PayrollDashboard periods={periods.map((period) => ({ id: period.id, name: period.name }))} selectedId={selected.id} employees={items.length} gross={items.reduce((sum, item) => sum + item.gross, 0)} deduction={items.reduce((sum, item) => sum + item.deduction, 0)} net={items.reduce((sum, item) => sum + item.net, 0)} status={selected.status} note={note} /></div>;
+    return <div><PageTitle title="Payroll Overview" subtitle="A summary of the selected payroll. Pay is changed in Payroll Processing." />{banner}<PayrollDashboard periods={periods.map((period) => ({ id: period.id, name: period.name }))} selectedId={selected.id} employees={items.length} gross={items.reduce((sum, item) => sum + item.gross, 0)} deduction={items.reduce((sum, item) => sum + item.deduction, 0)} net={items.reduce((sum, item) => sum + item.net, 0)} pph={items.reduce((sum, item) => sum + item.pph21, 0)} pphCompany={items.reduce((sum, item) => sum + storedTaxShare(item).company, 0)} pphEmployee={items.reduce((sum, item) => sum + storedTaxShare(item).employee, 0)} companyCost={items.reduce((sum, item) => sum + item.gross + item.bpjsEmployer + storedTaxShare(item).company, 0)} status={selected.status} note={note} /></div>;
   }
   return <div><PageTitle title={path === "payroll/approval" ? "Payroll Approval" : "Payroll Processing"} subtitle="The approver must be a different user from the preparer, even when both have the Payroll role." />{banner}<form className="toolbar"><label className="field"><Tx text={"Period"} /><select name="period" defaultValue={selected.id}>{periods.map((period) => <option key={period.id} value={period.id}>{period.name}</option>)}</select></label><div className="toolbar-actions"><button className="btn"><Tx text={"Show period"} /></button></div></form><div className="card"><Pipeline status={selected.status} /><p className="record"><strong>{selected.name}</strong><span>{translate(ctx.locale, selected.kind === "BONUS" ? "Bonus" : selected.kind === "THR" ? "THR" : "Regular")}</span></p><Status value={selected.status} />{filterNames.length ? <p className="hint">{translate(ctx.locale, "Filtered:")} {filterNames.join(" · ")}</p> : null}{selected.warningNote ? <p className="hint">{selected.warningNote.split("\n").map((line) => translate(ctx.locale, line)).join(" ")}</p> : null}<StatutoryNote line={ruleLine} />{selected.decisionNote ? <p className="hint">{translate(ctx.locale, "Approver note")}: {selected.decisionNote}</p> : null}{selected.needsRecalc ? <p className="hint"><Tx text={"Recalculate after the manual change before submitting."} /></p> : null}{revisions.some((row) => row.note && row.note !== selected.decisionNote) ? <div className="hint">{revisions.filter((row) => row.note && row.note !== selected.decisionNote).map((row) => <p key={row.id}>{translate(ctx.locale, "Approver note")}: {row.note}</p>)}</div> : null}<div className="form-actions">{hasPerm(ctx, "payroll.prepare") && ["DRAFT", "PROCESSED", "NEEDS_REVISION"].includes(selected.status) && (!selected.preparedById || selected.preparedById === ctx.userId) ? <form action={processAction}><TInput type="hidden" name="id" value={selected.id} /><button className="btn"><Tx text={selected.status === "DRAFT" ? "Process payroll" : "Recalculate"} /></button></form> : null}{hasPerm(ctx, "payroll.prepare") && canSubmitPayroll(selected.status, selected.needsRecalc) && selected.preparedById === ctx.userId ? <form action={submitPayrollAction}><TInput type="hidden" name="id" value={selected.id} /><button className="btn"><Tx text={selected.status === "NEEDS_REVISION" ? "Submit again for approval" : "Submit for approval"} /></button></form> : null}</div>{hasPerm(ctx, "payroll.approve") && selected.status === "SUBMITTED" ? <form action={payrollDecisionAction} className="inset"><TInput type="hidden" name="id" value={selected.id} /><label className="field"><Tx text={"Note"} /><TInput name="note" placeholder="Note" /></label><ChoiceButtons className="form-actions" choices={[{ value: "APPROVED", label: translate(ctx.locale, "Approve") }, { value: "RETURNED", label: translate(ctx.locale, "Return for revision"), secondary: true }]} /></form> : null}{hasPerm(ctx, "payroll.finalize") && selected.status === "APPROVED" ? <form action={finalizeAction} className="inset"><TInput type="hidden" name="id" value={selected.id} /><label><TInput name="confirm" type="checkbox" /> <Tx text={"I understand this locks the result"} /></label><button className="btn"><Tx text={"Finalize and lock"} /></button></form> : null}<PayLines periodId={selected.id} canEdit={editable} items={items.map((item) => ({ id: item.id, employeeId: item.employeeId, employeeName: item.employee.fullName, gross: item.gross, deduction: item.deduction, net: item.net, pph21: item.pph21, lines: JSON.parse(item.breakdown) as { name: string; kind: string; amount: number }[] }))} adjustments={adjustments.map((row) => ({ id: row.id, employeeId: row.employeeId, name: row.name, kind: row.kind, amount: row.amount, reason: row.reason, beforeGross: row.beforeGross, beforeDeduction: row.beforeDeduction, beforeNet: row.beforeNet, beforePph21: row.beforePph21, beforeAmount: row.beforeAmount, actorName: actorName.get(row.actorId) || "", when: `${formatLongDate(todayJakarta(row.createdAt), ctx.locale)} ${timeJakarta(row.createdAt)}`, createdAt: row.createdAt.toISOString() }))} /><div className="page-actions"><Link className="btn secondary" href={`/payroll/processing?period=${selected.id}`}><Tx text={"Processing"} /></Link><Link className="btn secondary" href={`/payroll/approval?period=${selected.id}`}><Tx text={"Approval"} /></Link></div></div></div>;
 }
@@ -278,7 +287,7 @@ async function TaxModule({ path, companyId, ctx, banner, query }: { path: string
   const setting = await prisma.companyStatutorySetting.findUnique({ where: { companyId } });
   const rules = await prisma.statutoryRule.findMany({ orderBy: { effectiveFrom: "desc" } });
   const currentRule = ruleForDate(rules, todayJakarta());
-  const items = await prisma.payrollItem.findMany({ where: { period: { companyId } }, include: { employee: true, period: true }, take: 50 });
+  const items = await prisma.payrollItem.findMany({ where: { period: { companyId } }, include: { employee: true, period: true }, orderBy: [{ period: { startDate: "desc" } }, { employee: { fullName: "asc" } }] });
   if (path === "tax/config") redirect("/tax/bpjs?view=changes");
   if (path === "tax/bpjs-health" || path === "tax/bpjs-tk") redirect("/tax/bpjs");
   let definition: import("@/lib/domain").RuleDefinition | null = null;
@@ -309,10 +318,34 @@ async function TaxModule({ path, companyId, ctx, banner, query }: { path: string
   }
   if (path === "tax/pph21") {
     const rows = await loadPph21Rows(companyId, { period: query.period, employee: query.employee, status: query.status });
-    return <div><PageTitle title="PPh 21" subtitle="Review PPh 21 parameters, the TER and Pasal 17 methods, and the withholding stored on payroll." />{banner}<Pph21Workspace tab={query.tab || ""} approved={approved} ruleCode={currentRule?.code || ""} effectiveFrom={currentRule?.effectiveFrom || ""} source={currentRule?.source || ""} definition={definition} rows={rows} filters={{ period: query.period || "", employee: query.employee || "", status: query.status || "" }} selectedId={query.item || ""} changes={changes.filter((row) => row.program === "PPh 21").map((row) => ({ id: row.id, field: row.field, before: row.before, after: row.after, source: row.source, effectiveFrom: row.effectiveFrom, status: row.status, user: row.user, when: row.when }))} /></div>;
+    const share = await taxShareState(companyId, todayJakarta());
+    const audits = await prisma.auditLog.findMany({ where: { companyId, action: "tax.share" }, orderBy: { createdAt: "desc" }, take: 100 });
+    const actors = audits.length ? await prisma.user.findMany({ where: { id: { in: [...new Set(audits.map((row) => row.actorId))] } }, select: { id: true, email: true } }) : [];
+    const actorEmail = new Map(actors.map((user) => [user.id, user.email]));
+    const shareChanges = audits.flatMap((row) => {
+      try {
+        const detail = JSON.parse(row.detail) as { kind: string; name: string; before: number | null; after: number | null; effectiveFrom: string; note: string };
+        const label = (value: number | null) => value == null ? "Company default" : `${value}% / ${100 - value}%`;
+        return [{
+          id: row.id,
+          field: detail.kind === "employee" ? `Employee tax share · ${detail.name}` : "Company tax share",
+          before: label(detail.before),
+          after: label(detail.after),
+          source: detail.note || (detail.kind === "employee" ? detail.name : "Company default"),
+          effectiveFrom: detail.effectiveFrom || "",
+          status: "COMPANY",
+          user: actorEmail.get(row.actorId) || "",
+          when: row.createdAt.toISOString().slice(0, 16).replace("T", " "),
+        }];
+      } catch {
+        return [];
+      }
+    });
+    return <div><PageTitle title="PPh 21" subtitle="Review PPh 21 parameters, the TER and Pasal 17 methods, and the withholding stored on payroll." />{banner}<Pph21Workspace tab={query.tab || ""} approved={approved} ruleCode={currentRule?.code || ""} effectiveFrom={currentRule?.effectiveFrom || ""} source={currentRule?.source || ""} definition={definition} rows={rows} filters={{ period: query.period || "", employee: query.employee || "", status: query.status || "" }} selectedId={query.item || ""} changes={[...shareChanges, ...changes.filter((row) => row.program === "PPh 21").map((row) => ({ id: row.id, field: row.field, before: row.before, after: row.after, source: row.source, effectiveFrom: row.effectiveFrom, status: row.status, user: row.user, when: row.when }))]} share={{ canEdit: hasPerm(ctx, "tax.configure"), companyPercent: share.companyPercent, effectiveFrom: share.effectiveFrom, employees: share.employees }} /></div>;
   }
+
   const title = path === "tax/reports" ? "Tax & Statutory Reports" : "Tax & Statutory Overview";
-  return <div><PageTitle title={title} subtitle="Exports are files for administrative use. Nothing is sent to a government system." />{banner}<p className="hint">{currentRule ? <><Tx text="Statutory rule" />: {currentRule.code} · {currentRule.name} · <Tx text="Effective from" /> {currentRule.effectiveFrom} · {currentRule.source || <Tx text="No source recorded" />} · <Tx text={verificationLabel(currentRule.approvalStatus)} /></> : <Tx text="No validated statutory rule is effective for this period." />}</p><div className="page-actions"><Link className="btn secondary" href="/tax/pph21"><Tx text="PPh 21" /></Link><Link className="btn secondary" href="/tax/bpjs"><Tx text="BPJS Components" /></Link><form method="get" action="/api/reports/tax"><button className="btn secondary"><Tx text={"Export Excel"} /></button></form><form method="get" action="/api/reports/tax"><TInput type="hidden" name="format" value="pdf" /><button className="btn secondary"><Tx text={"Export PDF"} /></button></form></div><div className="card table-wrap">{items.length === 0 ? <p className="empty"><Tx text={"No statutory lines yet."} /></p> : <table><thead><tr><th><Tx text={"Period"} /></th><th><Tx text={"Employee"} /></th><th className="num"><Tx text={"PPh 21"} /></th><th className="num"><Tx text={"BPJS employee"} /></th><th className="num"><Tx text={"BPJS employer"} /></th></tr></thead><tbody>{items.map((item) => <tr key={item.id}><td>{item.period.startDate.slice(0, 7)}</td><td>{item.employee.fullName}</td><td className="num">{formatIdr(item.pph21)}</td><td className="num">{formatIdr(item.bpjsEmployee)}</td><td className="num">{formatIdr(item.bpjsEmployer)}</td></tr>)}</tbody></table>}</div></div>;
+  return <div><PageTitle title={title} subtitle="Exports are files for administrative use. Nothing is sent to a government system." />{banner}<p className="hint">{currentRule ? <><Tx text="Statutory rule" />: {currentRule.code} · {currentRule.name} · <Tx text="Effective from" /> {currentRule.effectiveFrom} · {currentRule.source || <Tx text="No source recorded" />} · <Tx text={verificationLabel(currentRule.approvalStatus)} /></> : <Tx text="No validated statutory rule is effective for this period." />}</p><div className="page-actions"><Link className="btn secondary" href="/tax/pph21"><Tx text="PPh 21" /></Link><Link className="btn secondary" href="/tax/bpjs"><Tx text="BPJS Components" /></Link><form method="get" action="/api/reports/tax"><TInput type="hidden" name="month" value={query.period || ""} /><TInput type="hidden" name="employee" value={query.employee || ""} /><button className="btn secondary"><Tx text={"Export Excel"} /></button></form><form method="get" action="/api/reports/tax"><TInput type="hidden" name="format" value="pdf" /><TInput type="hidden" name="month" value={query.period || ""} /><TInput type="hidden" name="employee" value={query.employee || ""} /><button className="btn secondary"><Tx text={"Export PDF"} /></button></form></div><div className="card table-wrap">{items.length === 0 ? <p className="empty"><Tx text={"No statutory lines yet."} /></p> : <><form className="toolbar" method="get"><label className="field"><Tx text={"Period"} /><TInput name="period" placeholder="YYYY-MM" defaultValue={query.period || ""} /></label><label className="field"><Tx text={"Employee"} /><TInput name="employee" placeholder="Name or employee ID" defaultValue={query.employee || ""} /></label><div className="toolbar-actions"><button className="btn"><Tx text={"Filter"} /></button><Link className="btn secondary" href={path === "tax/reports" ? "/tax/reports" : "/tax"}><Tx text={"Clear filter"} /></Link></div></form><table><thead><tr><th><Tx text={"Period"} /></th><th><Tx text={"Employee"} /></th><th className="num"><Tx text={"PPh 21"} /></th><th className="num"><Tx text={"Company (%)"} /></th><th className="num"><Tx text={"Company share"} /></th><th className="num"><Tx text={"Employee (%)"} /></th><th className="num"><Tx text={"Employee share"} /></th><th className="num"><Tx text={"BPJS employee"} /></th><th className="num"><Tx text={"BPJS employer"} /></th></tr></thead><tbody>{items.filter((item) => { const period = item.period.startDate.slice(0, 7); const needle = (query.employee || "").trim().toLowerCase(); return (!query.period || period === query.period) && (!needle || item.employee.fullName.toLowerCase().includes(needle) || item.employee.employeeCode.toLowerCase().includes(needle)); }).map((item) => { const share = storedTaxShare(item); return <tr key={item.id}><td>{item.period.startDate.slice(0, 7)}</td><td>{item.employee.fullName}</td><td className="num">{formatIdr(item.pph21)}</td><td className="num">{share.percent}%</td><td className="num">{formatIdr(share.company)}</td><td className="num">{100 - share.percent}%</td><td className="num">{formatIdr(share.employee)}</td><td className="num">{formatIdr(item.bpjsEmployee)}</td><td className="num">{formatIdr(item.bpjsEmployer)}</td></tr>; })}</tbody></table></>}</div></div>;
 }
 
 function membershipRows(people: { id: string; employeeCode: string; fullName: string; status: string; lastWorkingDay: string; bpjsHealthNo: string; bpjsHealthOn: boolean; bpjsHealthStart: string; bpjsTkNo: string; bpjsJht: boolean; bpjsJkk: boolean; bpjsJkm: boolean; bpjsJp: boolean; bpjsTkStart: string }[]): MemberRow[] {
@@ -344,10 +377,61 @@ async function ApprovalModule({ path, companyId, ctx, banner, data, query }: { p
   const attendanceIds = visible.filter((task) => task.module === "ATTENDANCE").map((task) => task.subjectId);
   const attendanceRequests = attendanceIds.length ? await prisma.attendanceRequest.findMany({ where: { id: { in: attendanceIds } }, select: { id: true, kind: true, workDate: true, endDate: true, place: true, note: true, clockInAt: true, clockOutAt: true, createdAt: true, employee: { select: { fullName: true } } } }) : [];
   const attendanceTimes = new Map(attendanceRequests.map((row) => [row.id, row]));
+  const kpiIds = visible.filter((task) => task.module === "KPI" || task.module === "KPI_EVAL").map((task) => task.subjectId);
+  const kpiGoals = kpiIds.length ? await prisma.goal.findMany({ where: { id: { in: kpiIds } }, include: { employee: { include: { department: true } } } }) : [];
+  const makerIds = [...new Set(kpiGoals.map((goal) => goal.assignedById).filter(Boolean))];
+  const makers = makerIds.length ? await prisma.employee.findMany({ where: { id: { in: makerIds } }, select: { id: true, fullName: true } }) : [];
+  const kpiById = new Map(kpiGoals.map((goal) => [goal.id, goal]));
+  const makerName = new Map(makers.map((maker) => [maker.id, maker.fullName]));
   return <div><PageTitle title={path === "approvals/pending" ? "Pending Approvals" : "Approval Overview"} subtitle="You see tasks assigned to you." />{banner}<div className="grid">{visible.length === 0 ? <div className="card"><Tx text={"No pending tasks."} /></div> : visible.map((task) => {
-    const detail = attendanceLine(attendanceTimes.get(task.subjectId), ctx.locale);
-    return <DecisionCard key={task.id} task={task} locale={ctx.locale} detail={detail.text} allowReturn={detail.travel} />;
+    const attendance = attendanceLine(attendanceTimes.get(task.subjectId), ctx.locale);
+    const goal = kpiById.get(task.subjectId);
+    const detail = goal ? kpiLine(goal, makerName.get(goal.assignedById) || "", ctx.locale, task.module === "KPI_EVAL") : attendance.text;
+    return <DecisionCard key={task.id} task={task} locale={ctx.locale} detail={detail} more={goal ? <KpiPanel goal={goal} maker={makerName.get(goal.assignedById) || ""} approver={ctx.fullName} evaluation={task.module === "KPI_EVAL"} locale={ctx.locale} /> : null} allowReturn={attendance.travel || task.module === "KPI" || task.module === "KPI_EVAL"} />;
   })}</div>{data ? null : null}</div>;
+}
+
+function KpiPanel({ goal, maker, approver, evaluation, locale }: { goal: { title: string; metric: string; target: number; unit: string; weight: number; direction: string; startDate: string; endDate: string; current: number; score: number; feedback: string; progressNote: string; employee: { fullName: string; department: { name: string } | null } }; maker: string; approver: string; evaluation: boolean; locale: string }) {
+  const t = (value: string) => translate(locale, value);
+  const direction = goal.direction === "LOWER" ? "Lower" : goal.direction === "MILESTONE" ? "Milestone" : "Higher";
+  const achievement = Math.round(kpiAchievement(goal.direction, goal.target, goal.current) * 100) / 100;
+  const weighted = Math.round((goal.score * goal.weight) / 100 * 100) / 100;
+  const pair = (label: string, value: string) => <p><span className="hint">{t(label)}</span><br /><strong>{value || "—"}</strong></p>;
+  return (
+    <KpiToggle view={t("View detail")} hide={t("Hide detail")}>
+      <div className="card" style={{ margin: "8px 0" }}>
+        <div className="meter-top"><strong>{t("KPI details")}</strong><span className="badge neutral">{evaluation ? t("KPI evaluation approval") : t("KPI target approval")}</span></div>
+        <div className="form-grid">
+          {pair("Employee", goal.employee.fullName)}
+          {pair("Department", goal.employee.department?.name || "")}
+          {pair("Submitted by", maker)}
+          {pair("Approver", approver)}
+          {pair("Title", goal.title)}
+          {pair("Measure", goal.metric)}
+          {pair("Target", String(goal.target))}
+          {pair("Unit", goal.unit)}
+          {pair("Weight", `${goal.weight}%`)}
+          {pair("Direction", t(direction))}
+          {pair("Start", formatLongDate(goal.startDate, locale))}
+          {pair("End", formatLongDate(goal.endDate, locale))}
+          {evaluation ? pair("Actual", `${goal.current} ${goal.unit}`.trim()) : null}
+          {evaluation ? pair("Achievement", `${Number.isInteger(achievement) ? achievement.toFixed(0) : achievement.toFixed(2)}%`) : null}
+          {evaluation ? pair("Score", String(goal.score)) : null}
+          {evaluation ? pair("Weighted score", String(weighted)) : null}
+          {evaluation ? pair("Employee note", goal.progressNote) : null}
+          {evaluation ? pair("Feedback", goal.feedback) : null}
+          {evaluation ? pair("Evaluated by", maker) : null}
+        </div>
+      </div>
+    </KpiToggle>
+  );
+}
+
+function kpiLine(goal: { title: string; target: number; unit: string; weight: number; startDate: string; endDate: string; current: number; direction: string; score: number; feedback: string; employee: { fullName: string } }, maker: string, locale: string, evaluation: boolean) {
+  const t = (value: string) => translate(locale, value);
+  const base = `${t("Submitted by")} ${maker || "—"} · ${t("Employee")} ${goal.employee.fullName} · ${goal.title} · ${t("Target")} ${goal.target} ${goal.unit} · ${t("Weight")} ${goal.weight}% · ${goal.startDate} – ${goal.endDate}`;
+  if (!evaluation) return base;
+  return `${base} · ${t("Actual")} ${goal.current} · ${t("Achievement")} ${kpiAchievement(goal.direction, goal.target, goal.current).toFixed(1)}% · ${t("Score")} ${goal.score}${goal.feedback ? ` · ${goal.feedback}` : ""}`;
 }
 
 function attendanceLine(row: { kind: string; workDate: string; endDate: string; place: string; note: string; clockInAt: string; clockOutAt: string; createdAt: Date; employee: { fullName: string } } | undefined, locale: string) {
@@ -360,7 +444,7 @@ function attendanceLine(row: { kind: string; workDate: string; endDate: string; 
   return { text: `${t("Requested clock-in")} ${row.clockInAt || "—"} · ${t("Requested clock-out")} ${row.clockOutAt || "—"}`, travel: false };
 }
 
-function DecisionCard({ task, locale, detail = "", allowReturn = false }: { task: { id: string; module: string; subjectId: string; title: string }; locale: string; detail?: string; allowReturn?: boolean }) {
+function DecisionCard({ task, locale, detail = "", more = null, allowReturn = false }: { task: { id: string; module: string; subjectId: string; title: string }; locale: string; detail?: string; more?: React.ReactNode; allowReturn?: boolean }) {
   const t = (value: string) => translate(locale, value);
   const head = <div className="decision-head"><Status value={task.module} /><strong>{t(task.title)}</strong></div>;
   const note = <TInput name="note" placeholder={t("Note")} />;
@@ -371,8 +455,8 @@ function DecisionCard({ task, locale, detail = "", allowReturn = false }: { task
   if (task.module === "LEAVE_CANCEL") return <form action={leaveCancelDecisionAction} className="card decision">{head}<TInput type="hidden" name="id" value={task.subjectId} /><TInput name="restoreDays" type="number" step="0.5" placeholder={t("Days to restore")} required />{note}<ChoiceButtons choices={[{ value: "APPROVED", label: t("Approve cancellation") }, { value: "REJECTED", label: t("Keep the leave"), secondary: true }]} /></form>;
   if (task.module === "ATTENDANCE") return <form action={offsiteDecisionAction} className="card decision">{head}{detail ? <p className="hint">{detail}</p> : null}<TInput type="hidden" name="id" value={task.subjectId} />{note}{standard(allowReturn)}</form>;
   if (task.module === "LOAN") return <form action={loanDecisionAction} className="card decision">{head}<TInput type="hidden" name="id" value={task.subjectId} />{note}{standard()}</form>;
-  if (task.module === "KPI") return <form action={kpiDecisionAction} className="card decision">{head}<TInput type="hidden" name="id" value={task.subjectId} />{note}{standard(true)}</form>;
-  if (task.module === "KPI_EVAL") return <form action={kpiEvalDecisionAction} className="card decision">{head}<TInput type="hidden" name="id" value={task.subjectId} />{note}{standard(true)}</form>;
+  if (task.module === "KPI") return <form action={kpiDecisionAction} className="card decision">{head}{more}{detail ? <p className="hint">{detail}</p> : null}<TInput type="hidden" name="id" value={task.subjectId} />{note}{standard(true)}</form>;
+  if (task.module === "KPI_EVAL") return <form action={kpiEvalDecisionAction} className="card decision">{head}{more}{detail ? <p className="hint">{detail}</p> : null}<TInput type="hidden" name="id" value={task.subjectId} />{note}{standard(true)}</form>;
   if (task.module === "REIMBURSEMENT") return <form action={claimDecisionAction} className="card decision">{head}<TInput type="hidden" name="id" value={task.subjectId} />{note}{standard()}</form>;
   if (task.module === "SHIFT") return <form action={swapDecisionAction} className="card decision">{head}<TInput type="hidden" name="id" value={task.subjectId} />{note}{standard()}</form>;
   if (task.module === "TIMESHEET") return <form action={timesheetDecisionAction} className="card decision">{head}<TInput type="hidden" name="id" value={task.subjectId} />{note}{standard()}</form>;

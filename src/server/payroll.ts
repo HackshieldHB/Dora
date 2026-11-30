@@ -9,11 +9,15 @@ import { assertDecision } from "@/lib/decision";
 import {
   calculatePay,
   canApprovePayroll,
+  effectiveCompanyPercent,
+  componentApplies,
+  positionIdAsOf,
   countLeaveDays,
   eachDate,
   employmentFactor,
   loanSchedule,
   paidLoanMonths,
+  payrollMonth,
   payrollApproverIds,
   ruleError,
   ruleForDate,
@@ -22,6 +26,7 @@ import {
   type RuleDefinition,
 } from "@/lib/domain";
 import { todayJakarta } from "@/lib/format";
+import { companyTaxPercentFor } from "./tax-share";
 import { canSubmitPayroll, componentBefore } from "@/lib/payroll-flow";
 import { requireCompany } from "./scope";
 import { commitApproval, planApproval, stageDecision } from "./workflow";
@@ -43,7 +48,39 @@ const employeeSelect = {
   bpjsJkm: true,
   bpjsJp: true,
   bpjsTkStart: true,
+  positionId: true,
 } as const;
+
+function storedLevelIds(raw: string) {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function selectedComponents(rows: { name: string; kind: string; calc: string; amount: number; active: boolean; scope: string; effectiveFrom: string; levelIds: string }[], periodEnd: string, employeeLevelId: string | null) {
+  return rows.filter((row) => componentApplies({ active: row.active, scope: row.scope, effectiveFrom: row.effectiveFrom, levelIds: storedLevelIds(row.levelIds), periodEnd, employeeLevelId })).map((row) => ({ name: row.name, kind: row.kind as "EARNING" | "DEDUCTION", calc: row.calc as "FIXED" | "PERCENT_BASIC", amount: row.amount }));
+}
+
+async function levelByEmployee(companyId: string, employees: { id: string; positionId: string | null }[], asOf: string) {
+  const [positions, events] = await Promise.all([
+    prisma.position.findMany({ where: { companyId }, select: { id: true, levelId: true } }),
+    prisma.employmentEvent.findMany({ where: { employeeId: { in: employees.map((row) => row.id) } }, select: { employeeId: true, effectiveDate: true, beforeJson: true } }),
+  ]);
+  const levels = new Map(positions.map((row) => [row.id, row.levelId]));
+  const grouped = new Map<string, { effectiveDate: string; beforeJson: string }[]>();
+  for (const event of events) {
+    const list = grouped.get(event.employeeId) || [];
+    list.push(event);
+    grouped.set(event.employeeId, list);
+  }
+  return new Map(employees.map((employee) => {
+    const positionId = positionIdAsOf(employee.positionId, grouped.get(employee.id) || [], asOf);
+    return [employee.id, positionId ? levels.get(positionId) || null : null] as const;
+  }));
+}
 
 function programOn(flag: boolean, start: string, periodEnd: string) {
   return flag && (!start || start <= periodEnd);
@@ -128,11 +165,16 @@ export async function statutoryRuleLine(period: { startDate: string; status: str
 
 const LOAN_LINE = "Employee loan installment";
 
-async function attachDueLoans(ctx: Ctx, employeeId: string, period: { id: string; kind: string; startDate: string; status: string; preparedById: string }) {
+async function attachDueLoans(ctx: Ctx, employeeId: string, period: { id: string; kind: string; name: string; startDate: string; endDate: string; status: string; preparedById: string }) {
   if (period.kind !== "REGULAR") return;
-  const month = period.startDate.slice(0, 7);
-  const loans = await prisma.employeeLoan.findMany({ where: { employeeId, status: "ACTIVE", startMonth: { not: "" } }, include: { installments: true, employee: true } });
+  const month = payrollMonth(period);
+  const loans = await prisma.employeeLoan.findMany({ where: { employeeId, status: "ACTIVE", remaining: { gt: 0 } }, include: { installments: true, employee: true } });
   for (const loan of loans) {
+    if (!loan.startMonth) {
+      if (loan.installments.some((row) => row.settled && row.month)) continue;
+      await prisma.employeeLoan.update({ where: { id: loan.id }, data: { startMonth: month } });
+      loan.startMonth = month;
+    }
     const schedule = loanSchedule(loan.amount, loan.tenor, loan.startMonth);
     const slot = schedule.find((row) => row.month === month);
     if (!slot || slot.amount <= 0) continue;
@@ -154,11 +196,11 @@ export async function queueLoanInstallment(ctx: Ctx, loanId: string, periodId: s
   if (!period || period.kind !== "REGULAR") throw new Error("Choose a draft or processed regular payroll period.");
   const loan = await prisma.employeeLoan.findFirst({ where: { id: loanId, companyId, status: "ACTIVE" }, include: { installments: true, employee: true } });
   if (!loan || loan.remaining <= 0) throw new Error("There is no active balance on this loan.");
+  const month = payrollMonth(period);
   if (!loan.startMonth) {
-    await prisma.employeeLoan.update({ where: { id: loan.id }, data: { startMonth: period.startDate.slice(0, 7) } });
-    loan.startMonth = period.startDate.slice(0, 7);
+    await prisma.employeeLoan.update({ where: { id: loan.id }, data: { startMonth: month } });
+    loan.startMonth = month;
   }
-  const month = period.startDate.slice(0, 7);
   const schedule = loanSchedule(loan.amount, loan.tenor, loan.startMonth);
   const slot = schedule.find((row) => row.month === month);
   if (!slot) throw new Error("This payroll period is outside the installment schedule.");
@@ -186,10 +228,13 @@ export async function processPayroll(ctx: Ctx, periodId: string) {
   const company = await prisma.company.findUniqueOrThrow({ where: { id: companyId } });
   const setting = await prisma.companyStatutorySetting.findUnique({ where: { companyId } });
   const { row: ruleRow, rule } = await loadStatutoryRule(period.startDate);
-  const components = await prisma.payrollComponent.findMany({ where: { companyId, active: true } });
+  const components = await prisma.payrollComponent.findMany({ where: { companyId } });
   const policy = await prisma.attendancePolicy.findUnique({ where: { companyId } });
   const holidays = new Set((await prisma.holiday.findMany({ where: { companyId } })).map((row) => row.date));
   const employees = await prisma.employee.findMany({ where: { companyId, status: { in: ["ACTIVE", "PENDING OFFBOARDING", "INACTIVE"] } }, select: employeeSelect });
+  const employeeLevels = await levelByEmployee(companyId, employees, period.startDate);
+  const taxDefault = await prisma.taxShareDefault.findUnique({ where: { companyId } });
+  const taxShares = new Map((await prisma.employeeTaxShare.findMany({ where: { companyId } })).map((row) => [row.employeeId, row]));
   const warnings: string[] = [];
   if (ruleRow.approvalStatus !== "APPROVED") warnings.push("This calculation uses a sample rule. It is not verified for official filing.");
   const items: Prisma.PayrollItemCreateManyInput[] = [];
@@ -232,12 +277,16 @@ export async function processPayroll(ctx: Ctx, periodId: string) {
     const bonusAmount = period.kind === "BONUS" ? extra?.amount ?? 0 : 0;
     if ((period.kind === "THR" && thrAmount <= 0) || (period.kind === "BONUS" && bonusAmount <= 0)) continue;
     const adjustmentOnly = period.kind === "ADJUSTMENT";
+    const employeeLevel = employeeLevels.get(employee.id) || null;
+    if (!adjustmentOnly && !employeeLevel && components.some((row) => row.active && row.scope === "LEVEL" && (!row.effectiveFrom || row.effectiveFrom <= period.endDate))) {
+      warnings.push(`${employee.fullName} has no job level, so level-based salary components were not applied.`);
+    }
     const taxFacts = await payrollTaxFacts(companyId, employee, period, setting?.bpjsKesEnabled ?? true);
     const result = calculatePay({
       kind: period.kind as "REGULAR" | "THR" | "BONUS" | "ADJUSTMENT",
       basicSalary: adjustmentOnly ? 0 : employee.basicSalary,
       factor: adjustmentOnly ? 1 : factor,
-      components: adjustmentOnly ? [] : components.map((row) => ({ name: row.name, kind: row.kind as "EARNING" | "DEDUCTION", calc: row.calc as "FIXED" | "PERCENT_BASIC", amount: row.amount })),
+      components: adjustmentOnly ? [] : selectedComponents(components, period.endDate, employeeLevel),
       overtimeIdr: overtime._sum.compensationIdr ?? 0,
       unpaidLeaveDays: unpaid,
       workdaysInPeriod,
@@ -255,6 +304,12 @@ export async function processPayroll(ctx: Ctx, periodId: string) {
       jkkClass: setting?.jkkClass ?? 1,
       bpjsKesEnabled: setting?.bpjsKesEnabled ?? true,
       includeOvertime: setting?.includeOvertime ?? false,
+      companyTaxPercent: effectiveCompanyPercent({
+        asOf: period.endDate,
+        companyPercent: taxDefault?.companyPercent ?? 0,
+        companyFrom: taxDefault?.effectiveFrom ?? "",
+        employee: taxShares.get(employee.id) ?? null,
+      }),
       ...taxFacts,
     });
     if (employee.basicSalary <= 0 && period.kind === "REGULAR") warnings.push(`${employee.fullName} has no basic salary.`);
@@ -267,6 +322,9 @@ export async function processPayroll(ctx: Ctx, periodId: string) {
       deduction: result.deduction,
       net: result.net,
       pph21: result.pph21,
+      pphCompanyPercent: result.pphCompanyPercent,
+      pphCompany: result.pphCompany,
+      pphEmployee: result.pphEmployee,
       bpjsEmployee: result.bpjsEmployee,
       bpjsEmployer: result.bpjsEmployer,
     });
@@ -527,11 +585,13 @@ export async function simulationBaseline(ctx: Ctx, employeeId: string, periodId:
   const company = await prisma.company.findUniqueOrThrow({ where: { id: companyId } });
   const setting = await prisma.companyStatutorySetting.findUnique({ where: { companyId } });
   const { row: ruleRow, rule } = await loadStatutoryRule(period.startDate);
-  const components = await prisma.payrollComponent.findMany({ where: { companyId, active: true } });
+  const components = await prisma.payrollComponent.findMany({ where: { companyId } });
   const policy = await prisma.attendancePolicy.findUnique({ where: { companyId } });
   const holidays = new Set((await prisma.holiday.findMany({ where: { companyId } })).map((row) => row.date));
   const factor = employmentFactor({ prorate: company.prorateSalary, periodStart: period.startDate, periodEnd: period.endDate, joinDate: employee.joinDate, lastWorkingDay: employee.lastWorkingDay });
   if (factor == null) return { ok: false as const, blocked: "This employee was not employed in that period. The simulation was not calculated." };
+  const employeeLevel = (await levelByEmployee(companyId, [employee], period.startDate)).get(employee.id) || null;
+  const applicable = period.kind === "ADJUSTMENT" ? [] : selectedComponents(components, period.endDate, employeeLevel);
   const schedules = await prisma.employeeSchedule.findMany({ where: { employeeId: employee.id } });
   const active = schedules.filter((row) => row.shiftId && row.effectiveStart <= period.startDate && (!row.effectiveEnd || row.effectiveEnd >= period.startDate));
   const storedDays = active.map((row) => row.dayOfWeek);
@@ -554,7 +614,7 @@ export async function simulationBaseline(ctx: Ctx, employeeId: string, periodId:
     kind: period.kind as "REGULAR" | "THR" | "BONUS" | "ADJUSTMENT",
     basicSalary: period.kind === "ADJUSTMENT" ? 0 : employee.basicSalary,
     factor,
-    components: (period.kind === "ADJUSTMENT" ? [] : components).map((row) => ({ name: row.name, kind: row.kind as "EARNING" | "DEDUCTION", calc: row.calc as "FIXED" | "PERCENT_BASIC", amount: row.amount })),
+    components: applicable,
     overtimeIdr: overtime._sum.compensationIdr ?? 0,
     unpaidLeaveDays: unpaid,
     workdaysInPeriod,
@@ -572,15 +632,16 @@ export async function simulationBaseline(ctx: Ctx, employeeId: string, periodId:
     jkkClass: setting?.jkkClass ?? 1,
     bpjsKesEnabled: setting?.bpjsKesEnabled ?? true,
     includeOvertime: setting?.includeOvertime ?? false,
+    companyTaxPercent: await companyTaxPercentFor(companyId, employee.id, period.endDate),
     ...(await payrollTaxFacts(companyId, employee, period, setting?.bpjsKesEnabled ?? true)),
   };
   return {
     ok: true as const,
     blocked: "",
-    assumption: [storedDays.length ? "" : "No shift was stored, so Monday to Friday is used, the same default as payroll processing.", ruleRow.approvalStatus === "APPROVED" ? "" : "This calculation uses a sample rule. It is not verified for official filing."].filter(Boolean).join(" "),
+    assumption: [storedDays.length ? "" : "No shift was stored, so Monday to Friday is used, the same default as payroll processing.", ruleRow.approvalStatus === "APPROVED" ? "" : "This calculation uses a sample rule. It is not verified for official filing.", !employeeLevel && components.some((row) => row.active && row.scope === "LEVEL" && (!row.effectiveFrom || row.effectiveFrom <= period.endDate)) ? `${employee.fullName} has no job level, so level-based salary components were not applied.` : ""].filter(Boolean).join(" "),
     employee: { id: employee.id, fullName: employee.fullName, employeeCode: employee.employeeCode, basicSalary: employee.basicSalary, ptkp: employee.ptkp },
     period: { id: period.id, name: period.name },
-    catalog: components.map((row) => ({ name: row.name, kind: row.kind, calc: row.calc, amount: row.amount })),
+    catalog: applicable,
     input,
     result: calculatePay(input),
   };

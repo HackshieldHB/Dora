@@ -24,7 +24,7 @@ export default async function PayrollLoansPage({ searchParams }: { searchParams:
   });
   return (
     <div>
-      <PageTitle title="Employee Loans" subtitle="An approved loan is deducted in the approval month and the months after it. Recalculate a draft payroll to add the installment. The balance changes only after that payroll is locked. This does not change the pay formula." />
+      <PageTitle title="Employee Loans" subtitle="An approved loan is deducted in the approval month and the months after it. A loan with no start month starts on the regular payroll you recalculate. Recalculate a draft payroll to add the installment. The balance changes only after that payroll is locked. This does not change the pay formula." />
       <Banner ok={params.ok} error={params.error} />
       <div className="card table-wrap">
         {loans.length === 0 ? <p className="empty"><Tx text={"No approved loans."} /></p> : (

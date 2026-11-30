@@ -13,6 +13,10 @@ export function PayrollDashboard({
   gross,
   deduction,
   net,
+  pph = 0,
+  pphCompany = 0,
+  pphEmployee = 0,
+  companyCost = 0,
   status,
   note,
 }: {
@@ -22,6 +26,10 @@ export function PayrollDashboard({
   gross: number;
   deduction: number;
   net: number;
+  pph?: number;
+  pphCompany?: number;
+  pphEmployee?: number;
+  companyCost?: number;
   status: string;
   note: string;
 }) {
@@ -43,6 +51,10 @@ export function PayrollDashboard({
         <div className="card"><p className="section-label"><Tx text="Total gross pay" /></p><strong>{money(gross)}</strong></div>
         <div className="card"><p className="section-label"><Tx text="Total deduction" /></p><strong>{money(deduction)}</strong></div>
         <div className="card"><p className="section-label"><Tx text="Total net pay" /></p><strong>{money(net)}</strong></div>
+        <div className="card"><p className="section-label"><Tx text="Total PPh 21" /></p><strong>{money(pph)}</strong></div>
+        <div className="card"><p className="section-label"><Tx text="Company share" /></p><strong>{money(pphCompany)}</strong></div>
+        <div className="card"><p className="section-label"><Tx text="Employee tax amount" /></p><strong>{money(pphEmployee)}</strong></div>
+        <div className="card"><p className="section-label"><Tx text="Company payroll cost" /></p><strong>{money(companyCost)}</strong></div>
       </div>
       <div className="card" style={{ marginTop: 14 }}>
         <Pipeline status={status} />

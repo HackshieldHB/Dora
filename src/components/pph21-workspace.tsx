@@ -6,6 +6,7 @@ import { Tx, useT } from "@/components/locale";
 import { formatIdr } from "@/lib/format";
 import type { RuleDefinition } from "@/lib/domain";
 import { DAILY_TER, TER_SOURCE, TER_TABLES, terCategory, type TerCategory } from "@/lib/tax-method";
+import { TaxShareEditor } from "@/components/tax-share-editor";
 
 export type PphResultRow = {
   id: string;
@@ -17,6 +18,9 @@ export type PphResultRow = {
   method: string;
   gross: number;
   pph21: number;
+  pphCompany: number;
+  pphEmployee: number;
+  companyPercent: number;
   status: string;
   lines: { name: string; kind: string; amount: number }[];
 };
@@ -40,6 +44,7 @@ export function Pph21Workspace({
   filters,
   selectedId,
   changes,
+  share,
 }: {
   tab: string;
   approved: boolean;
@@ -51,8 +56,9 @@ export function Pph21Workspace({
   filters: { period: string; employee: string; status: string };
   selectedId: string;
   changes: ChangeRow[];
+  share: { canEdit: boolean; companyPercent: number; effectiveFrom: string; employees: { id: string; code: string; name: string; department: string; position: string; mode: string; companyPercent: number; effectiveFrom: string; source: string }[] };
 }) {
-  const active = ["ptkp", "method", "calc", "history"].includes(tab) ? tab : "info";
+  const active = ["ptkp", "method", "share", "calc", "history"].includes(tab) ? tab : "info";
   const selected = rows.find((row) => row.id === selectedId) ?? null;
   return (
     <div className="stack-form">
@@ -63,12 +69,14 @@ export function Pph21Workspace({
           <Tab href="/tax/pph21" label="Information and rules" active={active === "info"} />
           <Tab href="/tax/pph21?tab=ptkp" label="PTKP parameters" active={active === "ptkp"} />
           <Tab href="/tax/pph21?tab=method" label="Rates and method" active={active === "method"} />
+          <Tab href="/tax/pph21?tab=share" label="Tax sharing" active={active === "share"} />
           <Tab href="/tax/pph21?tab=calc" label="Calculation" active={active === "calc"} />
           <Tab href="/tax/pph21?tab=history" label="Change history" active={active === "history"} />
         </div>
         {active === "info" ? <Info source={source} approved={approved} effectiveFrom={effectiveFrom} /> : null}
         {active === "ptkp" ? <Ptkp definition={definition} effectiveFrom={effectiveFrom} /> : null}
         {active === "method" ? <Method definition={definition} approved={approved} ruleCode={ruleCode} effectiveFrom={effectiveFrom} source={source} /> : null}
+        {active === "share" ? <TaxShareEditor canEdit={share.canEdit} companyPercent={share.companyPercent} effectiveFrom={share.effectiveFrom} employees={share.employees} /> : null}
         {active === "calc" ? <Calc approved={approved} rows={rows} filters={filters} selected={selected} ruleCode={ruleCode} source={source} /> : null}
         {active === "history" ? <History rows={changes} /> : null}
       </section>
@@ -197,6 +205,11 @@ function Calc({ approved, rows, filters, selected, ruleCode, source }: { approve
       <p><Tx text="The last tax month is December, or the month the employee stops working. PPh 21 = tax due for the tax year or part of the year − PPh 21 already withheld. The annual tax uses Pasal 17. Missing earlier payrolls are not estimated." /></p>
       <p className="hint"><Tx text="THR and bonus in the same month are added to that month's gross. They are not taxed with a separate annual-rate divided by 12." /></p>
       {approved ? null : <p className="hint"><Tx text="The active rule is still a sample. Do not treat the result as an official filing figure." /></p>}
+      <div className="grid stats">
+        <div className="card"><p className="section-label"><Tx text="Total PPh 21" /></p><strong>{formatIdr(rows.reduce((sum, row) => sum + row.pph21, 0))}</strong></div>
+        <div className="card"><p className="section-label"><Tx text="Company share" /></p><strong>{formatIdr(rows.reduce((sum, row) => sum + row.pphCompany, 0))}</strong></div>
+        <div className="card"><p className="section-label"><Tx text="Employee tax amount" /></p><strong>{formatIdr(rows.reduce((sum, row) => sum + row.pphEmployee, 0))}</strong></div>
+      </div>
       <p className="section-label"><Tx text="PPh 21 withholding results" /></p>
       <form className="toolbar" method="get" action="/tax/pph21">
         <input type="hidden" name="tab" value="calc" />
@@ -205,7 +218,7 @@ function Calc({ approved, rows, filters, selected, ruleCode, source }: { approve
         <label className="field"><Tx text="Calculation status" /><input name="status" defaultValue={filters.status} placeholder="Status" /></label>
         <button className="btn secondary"><Tx text="Filter" /></button>
       </form>
-      {rows.length === 0 ? <p className="empty"><Tx text="No statutory lines yet." /></p> : <div className="table-wrap"><table><thead><tr><th><Tx text="Tax period" /></th><th><Tx text="Employee ID" /></th><th><Tx text="Employee name" /></th><th><Tx text="PTKP" /></th><th><Tx text="TER category / method" /></th><th className="num"><Tx text="Gross income" /></th><th className="num"><Tx text="PPh 21" /></th><th><Tx text="Calculation status" /></th><th><Tx text="Action" /></th></tr></thead><tbody>{rows.map((row) => <tr key={row.id}><td>{row.period}</td><td>{row.employeeCode}</td><td>{row.name}</td><td>{row.ptkp}</td><td><Tx text={row.method} /></td><td className="num">{formatIdr(row.gross)}</td><td className="num">{formatIdr(row.pph21)}</td><td><Tx text={row.status} /></td><td><Link href={`/tax/pph21?${keep.toString()}&item=${row.id}`}><Tx text="Open detail" /></Link></td></tr>)}</tbody></table></div>}
+      {rows.length === 0 ? <p className="empty"><Tx text="No statutory lines yet." /></p> : <div className="table-wrap"><table><thead><tr><th><Tx text="Tax period" /></th><th><Tx text="Employee ID" /></th><th><Tx text="Employee name" /></th><th><Tx text="PTKP" /></th><th><Tx text="TER category / method" /></th><th className="num"><Tx text="Gross income" /></th><th className="num"><Tx text="PPh 21" /></th><th className="num"><Tx text="Company (%)" /></th><th className="num"><Tx text="Company share" /></th><th className="num"><Tx text="Employee (%)" /></th><th className="num"><Tx text="Employee tax amount" /></th><th><Tx text="Calculation status" /></th><th><Tx text="Action" /></th></tr></thead><tbody>{rows.map((row) => <tr key={row.id}><td>{row.period}</td><td>{row.employeeCode}</td><td>{row.name}</td><td>{row.ptkp}</td><td><Tx text={row.method} /></td><td className="num">{formatIdr(row.gross)}</td><td className="num">{formatIdr(row.pph21)}</td><td className="num">{row.companyPercent}%</td><td className="num">{formatIdr(row.pphCompany)}</td><td className="num">{100 - row.companyPercent}%</td><td className="num">{formatIdr(row.pphEmployee)}</td><td><Tx text={row.status} /></td><td><Link href={`/tax/pph21?${keep.toString()}&item=${row.id}`}><Tx text="Open detail" /></Link></td></tr>)}</tbody></table></div>}
       <div className="page-actions">
         <a className="btn secondary" href={exportHref}><Tx text="Export Excel" /></a>
         <a className="btn secondary" href={`${exportHref}${exportHref.includes("?") ? "&" : "?"}format=pdf`}><Tx text="Export PDF" /></a>
@@ -239,13 +252,13 @@ function History({ rows }: { rows: ChangeRow[] }) {
       <p className="section-label"><Tx text="PPh 21 parameter change history" /></p>
       <div className="toolbar">
         <label className="field"><Tx text="Parameter" /><input value={parameter} onChange={(event) => setParameter(event.target.value)} /></label>
-        <label className="field"><Tx text="Regulatory verification" /><select value={status} onChange={(event) => setStatus(event.target.value)}><option value="">{t("All")}</option><option value="APPROVED">{t("Approved for calculation")}</option><option value="SAMPLE">{t("Sample, not verified for official use")}</option></select></label>
+        <label className="field"><Tx text="Regulatory verification" /><select value={status} onChange={(event) => setStatus(event.target.value)}><option value="">{t("All")}</option><option value="APPROVED">{t("Approved for calculation")}</option><option value="SAMPLE">{t("Sample, not verified for official use")}</option><option value="COMPANY">{t("Company setting")}</option></select></label>
         <label className="field"><Tx text="Change date from" /><input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label>
         <label className="field"><Tx text="Change date to" /><input type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label>
         <label className="field"><Tx text="Search parameter or reference" /><input value={query} onChange={(event) => setQuery(event.target.value)} /></label>
       </div>
       <div className="table-wrap"><table><thead><tr><th><Tx text="Change date" /></th><th><Tx text="Parameter" /></th><th><Tx text="Previous value" /></th><th><Tx text="New value" /></th><th><Tx text="Legal reference" /></th><th><Tx text="Effective from" /></th><th><Tx text="Regulatory verification" /></th><th><Tx text="Changed by" /></th><th><Tx text="Parameter note" /></th><th><Tx text="Action" /></th></tr></thead><tbody>
-        {filtered.length === 0 ? <tr><td colSpan={10}><p className="empty"><Tx text="No change history yet" /></p><p><Tx text="No PPh 21 parameter change is recorded for the selected criteria." /></p></td></tr> : filtered.map((row) => <tr key={row.id}><td>{row.when}</td><td>{row.field}</td><td>{row.before}</td><td>{row.after}</td><td>{row.source || "—"}</td><td>{row.effectiveFrom}</td><td><Tx text={row.status === "APPROVED" ? "Approved for calculation" : "Sample, not verified for official use"} /></td><td>{row.user || "—"}</td><td>—</td><td><button type="button" className="text-action" onClick={() => setOpen(row.id)}><Tx text="Open detail" /></button></td></tr>)}
+        {filtered.length === 0 ? <tr><td colSpan={10}><p className="empty"><Tx text="No change history yet" /></p><p><Tx text="No PPh 21 parameter change is recorded for the selected criteria." /></p></td></tr> : filtered.map((row) => <tr key={row.id}><td>{row.when}</td><td>{row.field}</td><td>{row.before}</td><td>{row.after}</td><td>{row.source || "—"}</td><td>{row.effectiveFrom}</td><td><Tx text={row.status === "APPROVED" ? "Approved for calculation" : row.status === "COMPANY" ? "Company setting" : "Sample, not verified for official use"} /></td><td>{row.user || "—"}</td><td>—</td><td><button type="button" className="text-action" onClick={() => setOpen(row.id)}><Tx text="Open detail" /></button></td></tr>)}
       </tbody></table></div>
       {selected ? (
         <div className="card stack-form">
@@ -259,7 +272,7 @@ function History({ rows }: { rows: ChangeRow[] }) {
             <div><dt><Tx text="Effective from" /></dt><dd>{selected.effectiveFrom || "—"}</dd></div>
             <div><dt><Tx text="Change date" /></dt><dd>{selected.when}</dd></div>
             <div><dt><Tx text="Changed by" /></dt><dd>{selected.user || "—"}</dd></div>
-            <div><dt><Tx text="Regulatory verification" /></dt><dd><Tx text={selected.status === "APPROVED" ? "Approved for calculation" : "Sample, not verified for official use"} /></dd></div>
+            <div><dt><Tx text="Regulatory verification" /></dt><dd><Tx text={selected.status === "APPROVED" ? "Approved for calculation" : selected.status === "COMPANY" ? "Company setting" : "Sample, not verified for official use"} /></dd></div>
             <div><dt><Tx text="Parameter note" /></dt><dd>—</dd></div>
             <div><dt><Tx text="Rule version" /></dt><dd>{selected.id.split(":")[0]}</dd></div>
           </dl>

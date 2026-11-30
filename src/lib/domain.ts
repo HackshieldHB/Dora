@@ -244,6 +244,13 @@ export function shiftMonth(month: string, count: number): string {
   return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
 }
 
+export function payrollMonth(period: { name: string; startDate: string; endDate: string }): string {
+  const named = period.name.match(/(20\d{2})-(0[1-9]|1[0-2])/);
+  if (named) return `${named[1]}-${named[2]}`;
+  if (/^\d{4}-\d{2}/.test(period.endDate)) return period.endDate.slice(0, 7);
+  return period.startDate.slice(0, 7);
+}
+
 export function loanSchedule(amount: number, tenor: number, startMonth: string): { month: string; amount: number }[] {
   if (!/^\d{4}-\d{2}$/.test(startMonth) || tenor < 1 || amount <= 0) return [];
   const regular = loanInstallment(amount, tenor);
@@ -275,6 +282,48 @@ export function kpiAchievement(direction: string, target: number, actual: number
   if (direction === "LOWER") return actual === 0 ? 100 : (target / actual) * 100;
   if (direction === "MILESTONE") return actual >= target ? 100 : (actual / target) * 100;
   return (actual / target) * 100;
+}
+
+export const KPI_WEIGHT_LIMIT = "The total KPI weight for this employee exceeds 100% in the selected assessment period. Please adjust the KPI weight before submitting.";
+
+export function assessmentPeriodOf(goal: { assessmentPeriod?: string; startDate: string }) {
+  return goal.assessmentPeriod && /^\d{4}-\d{2}$/.test(goal.assessmentPeriod) ? goal.assessmentPeriod : goal.startDate.slice(0, 7);
+}
+
+export function kpiCountsTowardWeight(goal: { approvalStatus: string; status: string }) {
+  return Boolean(goal.approvalStatus) && goal.approvalStatus !== "REJECTED" && goal.status !== "CANCELLED";
+}
+
+export function kpiScorePoint(goal: { direction: string; target: number; current: number; score: number; evalStatus: string }) {
+  if (goal.evalStatus === "PENDING_FINAL" || goal.evalStatus === "FINALIZED") return goal.score;
+  return Math.min(100, Math.round(kpiAchievement(goal.direction, goal.target, goal.current) * 100) / 100);
+}
+
+export function weightedKpiScore(point: number, weight: number) {
+  return Math.round(point * weight) / 100;
+}
+
+export function kpiWorkflowStatus(goal: { approvalStatus: string; evalStatus: string; current: number; progressNote: string }) {
+  if (goal.approvalStatus === "DRAFT") return "DRAFT";
+  if (goal.approvalStatus === "PENDING") return "PENDING_APPROVAL";
+  if (goal.approvalStatus === "RETURNED" || goal.evalStatus === "RETURNED") return "RETURNED";
+  if (goal.approvalStatus === "REJECTED" || goal.evalStatus === "REJECTED") return "REJECTED";
+  if (goal.evalStatus === "EVAL_RETURNED") return "EVAL_RETURNED";
+  if (goal.evalStatus === "SUBMITTED") return "SUBMITTED_REVIEW";
+  if (goal.evalStatus === "PENDING_FINAL") return "PENDING_FINAL";
+  if (goal.evalStatus === "FINALIZED") return "FINALIZED";
+  if (goal.current > 0 || goal.progressNote.trim()) return "IN_WORK";
+  return "ACTIVE";
+}
+
+export function overallKpi(goals: { approvalStatus: string; status: string; evalStatus: string; weight: number; direction: string; target: number; current: number; score: number }[]) {
+  const counted = goals.filter(kpiCountsTowardWeight);
+  const weight = counted.reduce((sum, goal) => sum + goal.weight, 0);
+  const total = Math.round(counted.reduce((sum, goal) => sum + weightedKpiScore(kpiScorePoint(goal), goal.weight), 0) * 100) / 100;
+  const invalid = weight > 100;
+  const final = !invalid && counted.length > 0 && weight === 100 && counted.every((goal) => goal.evalStatus === "FINALIZED");
+  const status = counted.length > 0 && counted.every((goal) => goal.approvalStatus === "DRAFT") ? "DRAFT" : final ? "DONE" : "ON_PROGRESS";
+  return { weight, total, invalid, final, status };
 }
 
 export function leaveRemaining(input: {
@@ -600,12 +649,70 @@ export function compensationIdr(validMinutes: number, basicSalary: number, hourl
 }
 
 export function compensationAmount(input: { validMinutes: number; basicSalary: number; hourlyDivisor: number; multiplier: number; payMethod?: string; fixedHourlyRate?: number }): number {
+  const formula = compensationIdr(input.validMinutes, input.basicSalary, input.hourlyDivisor, input.multiplier);
   const hourly = input.fixedHourlyRate ?? 0;
-  if (hourly > 0) {
-    if (input.validMinutes <= 0) return 0;
-    return Math.round((input.validMinutes / 60) * hourly);
+  const fixed = input.payMethod === "FIXED_HOURLY" || (input.payMethod !== "FORMULA" && input.payMethod !== "DAY_RATE" && hourly > 0);
+  if (fixed && hourly > 0 && input.validMinutes > 0) return Math.max(Math.round((input.validMinutes / 60) * hourly), formula);
+  return formula;
+}
+
+export type OvertimeDayKind = "NATIONAL" | "JOINT" | "COMPANY" | "WEEKEND" | "WEEKDAY";
+
+export function overtimeDayKind(input: { national: boolean; jointApplied: boolean; companyHoliday: boolean; scheduledWork: boolean }): OvertimeDayKind {
+  if (input.national) return "NATIONAL";
+  if (input.jointApplied) return "JOINT";
+  if (input.companyHoliday) return "COMPANY";
+  if (!input.scheduledWork) return "WEEKEND";
+  return "WEEKDAY";
+}
+
+export function overtimeMinuteSplit(input: {
+  requestStart: string;
+  requestEnd: string;
+  shiftStart: string;
+  shiftEnd: string;
+  clockIn: string;
+  clockOut: string;
+  allowBefore: boolean;
+  allowAfter: boolean;
+}): { first: number; second: number } {
+  if (!input.clockIn || !input.clockOut) return { first: 0, second: 0 };
+  const requested = span(input.requestStart, input.requestEnd);
+  const actual = span(input.clockIn, input.clockOut);
+  const shift = span(input.shiftStart, input.shiftEnd);
+  const shared: [number, number] = [Math.max(requested[0], actual[0]), Math.min(requested[1], actual[1])];
+  if (shared[1] <= shared[0]) return { first: 0, second: 0 };
+  const windows: [number, number][] = [];
+  if (input.allowBefore) windows.push([shift[0] - 1440, shift[0]]);
+  if (input.allowAfter) windows.push([shift[1], shift[1] + 1440]);
+  let first = 0;
+  let second = 0;
+  for (const window of windows) {
+    const start = Math.max(shared[0], window[0]);
+    const end = Math.min(shared[1], window[1]);
+    if (end <= start) continue;
+    if (end <= 1440) first += end - start;
+    else if (start >= 1440) second += end - start;
+    else {
+      first += 1440 - start;
+      second += end - 1440;
+    }
   }
-  return compensationIdr(input.validMinutes, input.basicSalary, input.hourlyDivisor, input.multiplier);
+  return { first, second };
+}
+
+export function allocateValidatedMinutes(payable: number, firstRaw: number, secondRaw: number): { first: number; second: number } {
+  const raw = firstRaw + secondRaw;
+  if (payable <= 0 || raw <= 0) return { first: 0, second: 0 };
+  if (secondRaw <= 0) return { first: payable, second: 0 };
+  if (firstRaw <= 0) return { first: 0, second: payable };
+  const second = Math.min(payable, Math.round((payable * secondRaw) / raw));
+  return { first: payable - second, second };
+}
+
+export function ratedOvertimeAmount(segments: { minutes: number; rate: number }[], formulaAmount: number): number {
+  const nominal = segments.reduce((sum, segment) => sum + (segment.minutes > 0 && segment.rate > 0 ? Math.round((segment.minutes / 60) * segment.rate) : 0), 0);
+  return Math.max(nominal, Math.max(0, formulaAmount));
 }
 
 export function fullPayrollColumn(line: { name: string; kind: string }): string {
@@ -714,10 +821,38 @@ export type PayResult = {
   deduction: number;
   net: number;
   pph21: number;
+  pphCompany: number;
+  pphEmployee: number;
+  pphCompanyPercent: number;
   bpjsEmployee: number;
   bpjsEmployer: number;
   warnings: string[];
 };
+
+export function splitTaxShare(total: number, companyPercent: number): { company: number; employee: number; percent: number } {
+  const percent = Math.min(100, Math.max(0, Math.round(companyPercent)));
+  const company = Math.round((total * percent) / 100);
+  return { company, employee: total - company, percent };
+}
+
+export function effectiveCompanyPercent(input: {
+  asOf: string;
+  companyPercent: number;
+  companyFrom: string;
+  employee: { mode: string; companyPercent: number; effectiveFrom: string } | null;
+}): number {
+  const companyDefault = !input.companyFrom || input.companyFrom <= input.asOf ? input.companyPercent : 0;
+  const row = input.employee;
+  if (!row || row.mode === "DEFAULT" || (row.effectiveFrom && row.effectiveFrom > input.asOf)) return companyDefault;
+  if (row.mode === "COMPANY") return 100;
+  if (row.mode === "SHARED") return Math.min(100, Math.max(0, Math.round(row.companyPercent)));
+  return 0;
+}
+
+export function storedTaxShare(item: { pph21: number; pphCompany: number; pphEmployee: number; pphCompanyPercent: number }): { company: number; employee: number; percent: number } {
+  if (item.pphCompany === 0 && item.pphEmployee === 0) return { company: 0, employee: item.pph21, percent: 0 };
+  return { company: item.pphCompany, employee: item.pphEmployee, percent: item.pphCompanyPercent };
+}
 
 function money(value: number): number {
   return Math.round(value);
@@ -772,6 +907,7 @@ export function calculatePay(input: {
   sameMonthGross?: number;
   sameMonthPph?: number;
   sameMonthKnown?: boolean;
+  companyTaxPercent?: number;
 }): PayResult {
   const lines: PayLine[] = [];
   const warnings: string[] = [];
@@ -870,6 +1006,11 @@ export function calculatePay(input: {
     pph21 = withheld.amount;
     if (pph21 !== 0) lines.push({ name: "PPh 21", kind: "DEDUCTION", amount: pph21 });
   }
+  const share = splitTaxShare(pph21, input.companyTaxPercent ?? 0);
+  const taxLine = lines.find((line) => line.name === "PPh 21" && line.kind === "DEDUCTION");
+  if (taxLine) taxLine.amount = share.employee;
+  if (taxLine && taxLine.amount === 0) lines.splice(lines.indexOf(taxLine), 1);
+  if (share.company !== 0) lines.push({ name: "PPh 21 borne by company", kind: "INFO", amount: share.company });
 
   const deduction = lines.filter((line) => line.kind === "DEDUCTION").reduce((sum, line) => sum + line.amount, 0);
   return {
@@ -878,10 +1019,32 @@ export function calculatePay(input: {
     deduction,
     net: earnings - deduction,
     pph21,
+    pphCompany: share.company,
+    pphEmployee: share.employee,
+    pphCompanyPercent: share.percent,
     bpjsEmployee,
     bpjsEmployer,
     warnings,
   };
+}
+
+export function positionIdAsOf(currentPositionId: string | null, events: { effectiveDate: string; beforeJson: string }[], asOf: string): string | null {
+  const later = events.filter((event) => event.effectiveDate > asOf).sort((a, b) => a.effectiveDate.localeCompare(b.effectiveDate));
+  if (!later.length) return currentPositionId || null;
+  try {
+    const before = JSON.parse(later[0].beforeJson) as { positionId?: string | null };
+    if ("positionId" in before) return before.positionId || null;
+  } catch {
+    return currentPositionId || null;
+  }
+  return currentPositionId || null;
+}
+
+export function componentApplies(input: { active: boolean; scope: string; effectiveFrom: string; levelIds: string[]; periodEnd: string; employeeLevelId: string | null }): boolean {
+  if (!input.active) return false;
+  if (input.effectiveFrom && input.effectiveFrom > input.periodEnd) return false;
+  if (input.scope !== "LEVEL") return true;
+  return Boolean(input.employeeLevelId && input.levelIds.includes(input.employeeLevelId));
 }
 
 export function onboardingGaps(input: {

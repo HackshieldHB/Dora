@@ -28,7 +28,8 @@ export async function buildPayslipPdf(item: {
   y -= 6;
   const earnings = lines.filter((line) => line.kind === "EARNING" || line.kind === "INCENTIVE");
   const deductions = lines.filter((line) => line.kind === "DEDUCTION");
-  const employer = lines.filter((line) => line.kind === "INFO");
+  const companyTax = lines.find((line) => line.name === "PPh 21 borne by company");
+  const employer = lines.filter((line) => line.kind === "INFO" && line.name !== "PPh 21 borne by company");
   const gross = earnings.reduce((sum, line) => sum + line.amount, 0);
   const deduction = deductions.reduce((sum, line) => sum + line.amount, 0);
   draw("Earnings", 12, bold);
@@ -39,6 +40,14 @@ export async function buildPayslipPdf(item: {
   draw(`Total deduction    ${rupiah(deduction)}`, 11, bold);
   y -= 4;
   draw(`Take home pay    ${rupiah(item.net)}`, 14, bold);
+  if (companyTax) {
+    const employeeTax = deductions.find((line) => line.name === "PPh 21")?.amount ?? 0;
+    y -= 4;
+    draw("PPh 21 sharing", 12, bold);
+    draw(`Total PPh 21    ${rupiah(employeeTax + companyTax.amount)}`, 11);
+    draw(`Company share    ${rupiah(companyTax.amount)}`, 11);
+    draw(`Employee share    ${rupiah(employeeTax)}`, 11);
+  }
   if (employer.length) {
     y -= 4;
     draw("Employer contributions (not deducted)", 12, bold);

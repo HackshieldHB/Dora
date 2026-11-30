@@ -1,5 +1,6 @@
 import { requireUser } from "@/lib/context";
 import { visibleNav } from "@/lib/permissions";
+import { managesKpis } from "@/server/goals-access";
 import { moduleSections } from "@/lib/workspace";
 import { ModuleBoard } from "@/components/module-board";
 import { Banner } from "@/components/ui";
@@ -13,7 +14,7 @@ export default async function MenuPage({ searchParams }: { searchParams: Promise
   const hour = Number(timeJakarta().slice(0, 2));
   const greeting = text(hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening");
   const who = ctx.fullName.includes("@") ? ctx.fullName.split("@")[0] : (ctx.fullName.split(" ")[0] || ctx.fullName);
-  const sections = moduleSections(visibleNav(ctx.permissions, Boolean(ctx.employeeId)));
+  const sections = moduleSections(visibleNav(ctx.permissions, Boolean(ctx.employeeId), await managesKpis(ctx)));
   return (
     <div className="launcher">
       <Banner error={params.error} ok={params.ok} />

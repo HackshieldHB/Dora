@@ -3,7 +3,7 @@ import { audit } from "@/lib/audit";
 import { activeDelegate, notify } from "@/lib/notify";
 import { hasPerm, type Ctx } from "@/lib/context";
 import { assertDecision } from "@/lib/decision";
-import { lateMinutes, loanInstallment, offsiteClockError, rangesOverlap, resolveAssignee, scheduleActive, shiftCrossesMidnight, travelDateError, travelDayError, weekday } from "@/lib/domain";
+import { KPI_WEIGHT_LIMIT, assessmentPeriodOf, kpiCountsTowardWeight, lateMinutes, loanInstallment, offsiteClockError, rangesOverlap, resolveAssignee, scheduleActive, shiftCrossesMidnight, travelDateError, travelDayError, weekday } from "@/lib/domain";
 import { todayJakarta } from "@/lib/format";
 import { saveEmployeeFile } from "@/lib/files";
 import { employeeWhere, requireCompany } from "./scope";
@@ -396,7 +396,13 @@ async function canTouchGoal(ctx: Ctx, goal: { employeeId: string; departmentId: 
   if (!owner) throw new Error("You cannot update this goal.");
 }
 
-export async function createGoal(ctx: Ctx, input: { employeeId: string; team: boolean; title: string; metric: string; unit: string; target: number; startDate: string; endDate: string; weight?: number; direction?: string; submit?: boolean }) {
+async function assertKpiWeight(companyId: string, employeeId: string, period: string, weight: number, exceptId = "") {
+  const rows = await prisma.goal.findMany({ where: { companyId, employeeId, approvalStatus: { not: "" }, ...(exceptId ? { NOT: { id: exceptId } } : {}) }, select: { weight: true, approvalStatus: true, status: true, assessmentPeriod: true, startDate: true } });
+  const used = rows.filter((row) => kpiCountsTowardWeight(row) && assessmentPeriodOf(row) === period).reduce((sum, row) => sum + row.weight, 0);
+  if (used + weight > 100) throw new Error(KPI_WEIGHT_LIMIT);
+}
+
+export async function createGoal(ctx: Ctx, input: { employeeId: string; team: boolean; title: string; metric: string; unit: string; target: number; startDate: string; endDate: string; assessmentPeriod?: string; weight?: number; direction?: string; submit?: boolean }) {
   const employee = await ownEmployee(ctx);
   const title = input.title.trim();
   const metric = input.metric.trim();
@@ -430,6 +436,9 @@ export async function createGoal(ctx: Ctx, input: { employeeId: string; team: bo
     approvalStatus = "DRAFT";
     weight = input.weight ?? 0;
     status = "DRAFT";
+    const period = input.assessmentPeriod && /^\d{4}-\d{2}$/.test(input.assessmentPeriod) ? input.assessmentPeriod : input.startDate.slice(0, 7);
+    if (input.submit) await assertKpiWeight(employee.companyId, report.id, period, weight);
+    input.assessmentPeriod = period;
   }
   const goal = await prisma.goal.create({
     data: {
@@ -443,6 +452,7 @@ export async function createGoal(ctx: Ctx, input: { employeeId: string; team: bo
       target: input.target,
       startDate: input.startDate,
       endDate: input.endDate,
+      assessmentPeriod: approvalStatus ? (input.assessmentPeriod && /^\d{4}-\d{2}$/.test(input.assessmentPeriod) ? input.assessmentPeriod : input.startDate.slice(0, 7)) : "",
       status,
       approvalStatus,
       weight,
@@ -451,7 +461,7 @@ export async function createGoal(ctx: Ctx, input: { employeeId: string; team: bo
   });
   await audit(ctx, "goal.create", "Goal", goal.id, title);
   if (approvalStatus === "DRAFT" && input.submit) return submitKpi(ctx, goal.id);
-  return approvalStatus ? "KPI saved as a draft." : "Goal saved as a draft. Submit it when the wording is final.";
+  return approvalStatus ? "KPI draft saved." : "Goal saved as a draft. Submit it when the wording is final.";
 }
 
 async function kpiApprover(ctx: Ctx, makerId: string) {
@@ -465,17 +475,30 @@ async function kpiApprover(ctx: Ctx, makerId: string) {
   return boss;
 }
 
+function kpiFocus(goal: { id: string; assessmentPeriod: string; startDate: string }) {
+  return `/goals?period=${encodeURIComponent(assessmentPeriodOf(goal))}&kpi=${encodeURIComponent(goal.id)}`;
+}
+
+function myKpiFocus(goal: { id: string }) {
+  return `/me/goals?tab=assigned&kpi=${encodeURIComponent(goal.id)}`;
+}
+
 export async function submitKpi(ctx: Ctx, goalId: string) {
-  const goal = await prisma.goal.findFirst({ where: { id: goalId, companyId: requireCompany(ctx), assignedById: ctx.employeeId || "", approvalStatus: { in: ["DRAFT", "RETURNED"] } } });
-  if (!goal) throw new Error("Only your draft KPI can be submitted.");
+  const companyId = requireCompany(ctx);
+  const goal = await prisma.goal.findFirst({ where: { id: goalId, companyId, assignedById: ctx.employeeId || "" } });
+  if (!goal || (goal.approvalStatus !== "DRAFT" && goal.approvalStatus !== "RETURNED" && goal.approvalStatus !== "PENDING")) throw new Error("Only your draft KPI can be submitted.");
+  if (goal.approvalStatus === "PENDING") return "KPI successfully submitted for approval.";
+  await assertKpiWeight(companyId, goal.employeeId, assessmentPeriodOf(goal), goal.weight, goal.id);
   const boss = await kpiApprover(ctx, goal.assignedById);
-  await prisma.goal.update({ where: { id: goal.id }, data: { approvalStatus: "PENDING", approverId: boss.id, decisionNote: "" } });
+  const updated = await prisma.goal.updateMany({ where: { id: goal.id, approvalStatus: { in: ["DRAFT", "RETURNED"] } }, data: { approvalStatus: "PENDING", approverId: boss.id, decisionNote: "" } });
+  if (updated.count !== 1) return "KPI successfully submitted for approval.";
+  await prisma.approvalTask.updateMany({ where: { companyId, module: "KPI", subjectId: goal.id, status: "PENDING" }, data: { status: "DONE" } });
   await prisma.approvalTask.create({
-    data: { companyId: goal.companyId, module: "KPI", subjectId: goal.id, assigneeId: boss.id, originalAssigneeId: boss.id, requesterId: ctx.userId, title: `KPI: ${goal.title}`, href: "/approvals/pending" },
+    data: { companyId, module: "KPI", subjectId: goal.id, assigneeId: boss.id, originalAssigneeId: boss.id, requesterId: ctx.userId, title: `KPI: ${goal.title}`, href: kpiFocus(goal) },
   });
-  await notify(boss.id, "KPI waiting for approval", goal.title, "/approvals/pending");
+  await notify(boss.id, "KPI waiting for approval", goal.title, kpiFocus(goal));
   await audit(ctx, "goal.submit", "Goal", goal.id, "PENDING");
-  return `KPI sent to ${boss.employee?.fullName || "your direct supervisor"}.`;
+  return "KPI successfully submitted for approval.";
 }
 
 export async function decideKpi(ctx: Ctx, goalId: string, decision: "APPROVED" | "REJECTED" | "RETURNED", note: string) {
@@ -494,29 +517,34 @@ export async function decideKpi(ctx: Ctx, goalId: string, decision: "APPROVED" |
   });
   await prisma.approvalTask.update({ where: { id: task.id }, data: { status: "DONE" } });
   await prisma.approvalDecision.create({ data: { taskId: task.id, actorId: ctx.userId, decision, note } });
-  const owner = await prisma.user.findFirst({ where: { employeeId: goal.assignedById } });
-  if (owner) await notify(owner.id, `KPI ${approvalStatus.toLowerCase()}`, note || goal.title, "/goals");
+  const owner = await prisma.user.findFirst({ where: { employeeId: goal.assignedById, status: "ACTIVE" } });
+  if (owner) await notify(owner.id, `KPI ${approvalStatus.toLowerCase()}`, note || goal.title, kpiFocus(goal));
+  if (decision === "APPROVED") {
+    const employee = await prisma.user.findFirst({ where: { employeeId: goal.employeeId, status: "ACTIVE" } });
+    if (employee && employee.id !== owner?.id) await notify(employee.id, "KPI approved", goal.title, myKpiFocus(goal));
+  }
   await audit(ctx, "goal.decide", "Goal", goal.id, decision);
   return "KPI decision saved.";
 }
 
 export async function reviewKpi(ctx: Ctx, goalId: string, input: { decision: "ACCEPT" | "RETURNED"; score?: number; feedback?: string; note: string }) {
-  const goal = await prisma.goal.findFirst({ where: { id: goalId, companyId: requireCompany(ctx), assignedById: ctx.employeeId || "", approvalStatus: "APPROVED", evalStatus: "SUBMITTED" } });
+  const goal = await prisma.goal.findFirst({ where: { id: goalId, companyId: requireCompany(ctx), assignedById: ctx.employeeId || "", approvalStatus: "APPROVED", evalStatus: { in: ["SUBMITTED", "EVAL_RETURNED"] } } });
   if (!goal) throw new Error("This KPI is not waiting for your review.");
   if (input.decision === "RETURNED") {
     if (!input.note.trim()) throw new Error("A return for revision needs a reason.");
     await prisma.goal.update({ where: { id: goal.id }, data: { evalStatus: "RETURNED", decisionNote: input.note.trim() } });
     const owner = await prisma.user.findFirst({ where: { employeeId: goal.employeeId } });
-    if (owner) await notify(owner.id, "KPI returned", input.note, "/me/goals?tab=assigned");
+    if (owner) await notify(owner.id, "KPI returned", input.note, myKpiFocus(goal));
     return "Realization returned to the employee.";
   }
   if (!Number.isInteger(input.score) || (input.score ?? 0) < 0 || (input.score ?? 0) > 100) throw new Error("The score must be a whole number from 0 to 100.");
   const boss = await kpiApprover(ctx, goal.assignedById);
-  await prisma.goal.update({ where: { id: goal.id }, data: { evalStatus: "PENDING_FINAL", score: input.score ?? 0, feedback: (input.feedback || "").trim().slice(0, 500), approverId: boss.id } });
+  await prisma.goal.update({ where: { id: goal.id }, data: { evalStatus: "PENDING_FINAL", score: input.score ?? 0, feedback: (input.feedback || "").trim().slice(0, 500), decisionNote: input.note.trim().slice(0, 500), approverId: boss.id } });
+  await prisma.approvalTask.updateMany({ where: { companyId: goal.companyId, module: "KPI_EVAL", subjectId: goal.id, status: "PENDING" }, data: { status: "DONE" } });
   await prisma.approvalTask.create({
-    data: { companyId: goal.companyId, module: "KPI_EVAL", subjectId: goal.id, assigneeId: boss.id, originalAssigneeId: boss.id, requesterId: ctx.userId, title: `KPI evaluation: ${goal.title}`, href: "/approvals/pending" },
+    data: { companyId: goal.companyId, module: "KPI_EVAL", subjectId: goal.id, assigneeId: boss.id, originalAssigneeId: boss.id, requesterId: ctx.userId, title: `KPI evaluation: ${goal.title}`, href: kpiFocus(goal) },
   });
-  await notify(boss.id, "KPI evaluation waiting for approval", goal.title, "/approvals/pending");
+  await notify(boss.id, "KPI evaluation waiting for approval", goal.title, kpiFocus(goal));
   await audit(ctx, "goal.review", "Goal", goal.id, String(input.score));
   return "Evaluation sent to your direct supervisor.";
 }
@@ -529,15 +557,40 @@ export async function decideKpiEval(ctx: Ctx, goalId: string, decision: "APPROVE
   if (!goal) throw new Error("This evaluation is not waiting for approval.");
   const task = await prisma.approvalTask.findFirst({ where: { companyId, module: "KPI_EVAL", subjectId: goal.id, status: "PENDING", assigneeId: ctx.userId } });
   if (!task || !hasPerm(ctx, "approvals.act") || goal.approverId !== ctx.userId) throw new Error("This evaluation is not assigned to you.");
-  const evalStatus = decision === "APPROVED" ? "FINALIZED" : decision === "REJECTED" ? "REJECTED" : "SUBMITTED";
+  const evalStatus = decision === "APPROVED" ? "FINALIZED" : decision === "REJECTED" ? "REJECTED" : "EVAL_RETURNED";
   await prisma.goal.update({ where: { id: goal.id }, data: { evalStatus, decisionNote: note } });
   await prisma.approvalTask.update({ where: { id: task.id }, data: { status: "DONE" } });
   await prisma.approvalDecision.create({ data: { taskId: task.id, actorId: ctx.userId, decision, note } });
-  const notifyEmployee = decision !== "RETURNED";
-  const recipient = await prisma.user.findFirst({ where: { employeeId: notifyEmployee ? goal.employeeId : goal.assignedById, status: "ACTIVE" } });
-  if (recipient) await notify(recipient.id, `KPI evaluation ${decision.toLowerCase()}`, note || goal.title, notifyEmployee ? "/me/goals?tab=assigned" : "/goals");
+  const manager = await prisma.user.findFirst({ where: { employeeId: goal.assignedById, status: "ACTIVE" } });
+  if (manager) await notify(manager.id, `KPI evaluation ${decision.toLowerCase()}`, note || goal.title, kpiFocus(goal));
+  if (decision !== "RETURNED") {
+    const employee = await prisma.user.findFirst({ where: { employeeId: goal.employeeId, status: "ACTIVE" } });
+    if (employee && employee.id !== manager?.id) await notify(employee.id, `KPI evaluation ${decision.toLowerCase()}`, note || goal.title, myKpiFocus(goal));
+  }
   await audit(ctx, "goal.finalize", "Goal", goal.id, decision);
   return "Evaluation decision saved.";
+}
+
+export async function reviseAssignedKpi(ctx: Ctx, goalId: string, input: { title: string; metric: string; unit: string; target: number; startDate: string; endDate: string; assessmentPeriod?: string; weight?: number; direction?: string; submit?: boolean }) {
+  const goal = await prisma.goal.findFirst({ where: { id: goalId, companyId: requireCompany(ctx), assignedById: ctx.employeeId || "", approvalStatus: { in: ["DRAFT", "RETURNED"] } } });
+  if (!goal) throw new Error("Only your draft KPI can be edited.");
+  const title = input.title.trim();
+  const metric = input.metric.trim();
+  if (!title || !metric) throw new Error("A goal needs a title and what is being measured.");
+  if (!Number.isFinite(input.target) || input.target <= 0) throw new Error("The target must be greater than zero.");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(input.endDate) || input.endDate < input.startDate) throw new Error("Choose a start date and an end date.");
+  if (!Number.isInteger(input.weight) || (input.weight ?? 0) < 1 || (input.weight ?? 0) > 100) throw new Error("KPI weight must be a whole number from 1 to 100.");
+  const direction = input.direction === "LOWER" || input.direction === "MILESTONE" ? input.direction : "HIGHER";
+  const period = input.assessmentPeriod && /^\d{4}-\d{2}$/.test(input.assessmentPeriod) ? input.assessmentPeriod : input.startDate.slice(0, 7);
+  const weight = input.weight ?? 0;
+  if (input.submit) await assertKpiWeight(goal.companyId, goal.employeeId, period, weight, goal.id);
+  await prisma.goal.update({
+    where: { id: goal.id },
+    data: { title, metric, unit: input.unit.trim().slice(0, 20), target: input.target, startDate: input.startDate, endDate: input.endDate, assessmentPeriod: period, weight, direction, decisionNote: "" },
+  });
+  await audit(ctx, "goal.revise", "Goal", goal.id, title);
+  if (input.submit) return submitKpi(ctx, goal.id);
+  return "KPI draft updated.";
 }
 
 export async function reviseGoal(ctx: Ctx, goalId: string, input: { title: string; metric: string; unit: string; target: number; startDate: string; endDate: string }) {
@@ -567,7 +620,7 @@ export async function updateGoal(ctx: Ctx, goalId: string, input: { current: num
   const goal = await prisma.goal.findFirst({ where: { id: goalId, companyId } });
   if (!goal) throw new Error("Goal not found.");
   if (goal.approvalStatus && goal.approvalStatus !== "APPROVED") throw new Error("This KPI is not active yet.");
-  if (goal.evalStatus === "FINALIZED" || goal.evalStatus === "PENDING_FINAL" || goal.evalStatus === "SUBMITTED") throw new Error("This KPI is locked while it is in review.");
+  if (goal.evalStatus === "FINALIZED" || goal.evalStatus === "PENDING_FINAL" || goal.evalStatus === "SUBMITTED" || goal.evalStatus === "EVAL_RETURNED") throw new Error("This KPI is locked while it is in review.");
   if (goal.status === "DRAFT") throw new Error("Submit the goal before updating progress.");
   await canTouchGoal(ctx, goal);
   if (!Number.isFinite(input.current) || input.current < 0) throw new Error("Progress cannot be negative.");
@@ -592,7 +645,7 @@ export async function updateGoal(ctx: Ctx, goalId: string, input: { current: num
   await prisma.goal.update({ where: { id: goal.id }, data });
   if (input.submit && goal.approvalStatus === "APPROVED") {
     const manager = await prisma.user.findFirst({ where: { employeeId: goal.assignedById, status: "ACTIVE" } });
-    if (manager) await notify(manager.id, "KPI realization submitted", goal.title, "/goals");
+    if (manager) await notify(manager.id, "KPI realization submitted", goal.title, kpiFocus(goal));
   }
   await audit(ctx, "goal.update", "Goal", goal.id, String(input.current));
   return input.submit ? "Realization submitted to your manager." : "Goal updated.";

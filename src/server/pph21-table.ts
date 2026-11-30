@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/db";
+import { storedTaxShare } from "@/lib/domain";
 import type { PphResultRow } from "@/components/pph21-workspace";
 
 export async function loadPph21Rows(companyId: string, query: { period?: string; employee?: string; status?: string }): Promise<PphResultRow[]> {
@@ -34,6 +35,10 @@ export async function loadPph21Rows(companyId: string, query: { period?: string;
       method,
       gross: item.gross,
       pph21: item.pph21,
+      ...(() => {
+        const share = storedTaxShare(item);
+        return { pphCompany: share.company, pphEmployee: share.employee, companyPercent: share.percent };
+      })(),
       status,
       lines,
     }];

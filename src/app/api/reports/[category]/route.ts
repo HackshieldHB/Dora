@@ -22,6 +22,7 @@ export async function GET(request: NextRequest, context: { params: Promise<{ cat
       branchId: params.get("branchId") || "",
       departmentId: params.get("departmentId") || "",
       locationId: params.get("locationId") || "",
+      employee: params.get("employee") || "",
     });
     await audit(ctx, "report.export", "Report", category, `${table.rows.length} rows`);
     if (params.get("format") === "pdf") {
