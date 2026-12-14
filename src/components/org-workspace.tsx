@@ -34,6 +34,7 @@ export function OrgWorkspace({
   const [statusFilter, setStatusFilter] = useState("");
   const [editing, setEditing] = useState<Position | null>(null);
   const [editingLevel, setEditingLevel] = useState<Level | null>(null);
+  const [editingDepartment, setEditingDepartment] = useState<Department | null>(null);
   const needle = query.trim().toLowerCase();
   const visibleDepartments = departments.filter((row) => !needle || row.name.toLowerCase().includes(needle));
   const visiblePositions = positions.filter((row) => {
@@ -61,12 +62,42 @@ export function OrgWorkspace({
       {tab === "divisions" ? (
         <section className="card">
           <div className="record-list">
-            {visibleDepartments.map((row) => (
-              <p className="record" key={row.id}>
-                <strong>{row.name}</strong>
-                <span>{row.maxOnLeave > 0 ? `${translate(locale, "Max")} ${row.maxOnLeave}` : translate(locale, "No leave cap")}{row.parentId ? ` · ${departments.find((item) => item.id === row.parentId)?.name || ""}` : ""}</span>
-              </p>
-            ))}
+            {visibleDepartments.map((row) => {
+              const blocked = new Set<string>([row.id]);
+              let grew = true;
+              while (grew) {
+                grew = false;
+                for (const item of departments) {
+                  if (item.parentId && blocked.has(item.parentId) && !blocked.has(item.id)) {
+                    blocked.add(item.id);
+                    grew = true;
+                  }
+                }
+              }
+              return (
+                <div key={row.id}>
+                  <div className="record">
+                    <div>
+                      <strong>{row.name}</strong>
+                      <p className="hint">{row.maxOnLeave > 0 ? `${translate(locale, "Max")} ${row.maxOnLeave}` : translate(locale, "No leave cap")}{row.parentId ? ` · ${departments.find((item) => item.id === row.parentId)?.name || ""}` : ""}</p>
+                    </div>
+                    {canManage ? <button className="btn secondary" type="button" onClick={() => setEditingDepartment(row)}><Tx text="Edit" /></button> : null}
+                  </div>
+                  {editingDepartment?.id === row.id ? (
+                    <form action={departmentAction} className="inset">
+                      <p className="section-label"><Tx text="Update department" /></p>
+                      <TInput type="hidden" name="id" value={row.id} />
+                      <label className="field"><Tx text="Name" /><TInput name="name" required defaultValue={row.name} /></label>
+                      <label className="field"><Tx text="Max people on leave at once" /><TInput name="maxOnLeave" type="number" min={0} required defaultValue={row.maxOnLeave} /></label>
+                      <p className="hint"><Tx text="Enter 0 when there is no limit on people leaving at the same time." /></p>
+                      <label className="field"><Tx text="Parent" /><select name="parentId" defaultValue={row.parentId || ""}><option value="">{translate(locale, "No parent")}</option>{departments.filter((item) => !blocked.has(item.id)).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+                      <label className="field"><Tx text="Effective date" /><TInput name="effectiveDate" type="date" defaultValue={new Date().toISOString().slice(0, 10)} required /></label>
+                      <div className="form-actions"><button className="btn" type="submit"><Tx text="Save change" /></button><button className="btn secondary" type="button" onClick={() => setEditingDepartment(null)}><Tx text="Cancel" /></button></div>
+                    </form>
+                  ) : null}
+                </div>
+              );
+            })}
           </div>
           {canManage ? (
             <details className="drawer">

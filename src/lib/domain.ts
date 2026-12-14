@@ -232,6 +232,20 @@ export function serviceMonths(joinDate: string, asOf: string): number {
   return Math.max(0, months);
 }
 
+export function quotaLeaveEligible(joinDate: string, minServiceMonths: number, asOf: string): boolean {
+  if (minServiceMonths <= 0) return true;
+  return serviceMonths(joinDate, asOf) >= minServiceMonths;
+}
+
+export function leaveBalanceKind(type: { balanceMode: string; quotaPeriod: string; minServiceMonths: number; carryForwardDays: number; quotaDays: number; maxCalendarDays: number }): "periodic" | "event" | "open" {
+  if (type.balanceMode !== "NONE") {
+    if (type.quotaPeriod === "MONTHLY" || type.minServiceMonths > 0 || type.carryForwardDays > 0) return "periodic";
+    return "event";
+  }
+  if (type.maxCalendarDays > 0 || type.quotaDays > 0) return "event";
+  return "open";
+}
+
 export function loanInstallment(amount: number, tenor: number): number {
   if (amount <= 0 || tenor < 1) return 0;
   return Math.ceil(amount / tenor);

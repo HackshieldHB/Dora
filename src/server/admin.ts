@@ -82,7 +82,26 @@ export async function saveDepartment(ctx: Ctx, input: { id?: string; name: strin
   const companyId = requireCompany(ctx);
   if (!input.name) throw new Error("Department name is required.");
   if (input.maxOnLeave < 0) throw new Error("The leave limit cannot be negative.");
-  if (input.parentId && input.parentId === input.id) throw new Error("A department cannot be its own parent.");
+  const rows = await prisma.department.findMany({ where: { companyId }, select: { id: true, parentId: true } });
+  if (input.parentId) {
+    if (!rows.some((row) => row.id === input.parentId)) throw new Error("Department not found.");
+    if (input.parentId === input.id) throw new Error("A department cannot be its own parent.");
+    const children = new Map<string, string[]>();
+    for (const row of rows) {
+      if (!row.parentId) continue;
+      children.set(row.parentId, [...(children.get(row.parentId) || []), row.id]);
+    }
+    const blocked = new Set<string>();
+    const walk = (id: string) => {
+      for (const child of children.get(id) || []) {
+        if (blocked.has(child)) continue;
+        blocked.add(child);
+        walk(child);
+      }
+    };
+    if (input.id) walk(input.id);
+    if (blocked.has(input.parentId)) throw new Error("A department cannot use one of its own child departments as its parent.");
+  }
   if (!input.id) {
     await prisma.department.create({ data: { companyId, name: input.name, parentId: input.parentId || null, maxOnLeave: input.maxOnLeave } });
     await audit(ctx, "department.save", "Department", input.name, input.name);
@@ -105,10 +124,11 @@ export async function saveDepartment(ctx: Ctx, input: { id?: string; name: strin
     });
     await prisma.department.update({ where: { id: current.id }, data: { name: input.name, maxOnLeave: input.maxOnLeave } });
     await audit(ctx, "department.schedule", "Department", current.id, input.effectiveDate);
-    return;
+    return "Department changes saved.";
   }
   await prisma.department.update({ where: { id: current.id }, data: { name: input.name, parentId, maxOnLeave: input.maxOnLeave } });
   await audit(ctx, "department.save", "Department", current.id, input.name);
+  return "Department changes saved.";
 }
 
 export async function savePositionLevel(ctx: Ctx, input: { id?: string; name: string; rank: number; active: boolean }) {

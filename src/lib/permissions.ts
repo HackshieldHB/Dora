@@ -185,13 +185,11 @@ export const NAV: NavItem[] = [
   {
     label: "Attendance & Leave",
     children: [
-      { label: "Attendance Overview", href: "/attendance", permission: "attendance.view" },
       { label: "Attendance Records", href: "/attendance/records", permission: "attendance.view" },
       { label: "Work Schedule & Shift", href: "/attendance/schedules", permission: "attendance.view" },
       { label: "Attendance Correction", href: "/attendance/corrections", permission: "attendance.correct" },
       { label: "Holiday Calendar", href: "/attendance/holidays", anyPermission: ["attendance.view", "attendance.self"] },
       { label: "My Attendance", href: "/me/attendance", permission: "attendance.self" },
-      { label: "Leave Overview", href: "/leave", permission: "leave.view" },
       { label: "Leave Requests", href: "/leave/requests", permission: "leave.view" },
       { label: "Permission & Sick Leave", href: "/leave/permission", permission: "leave.view" },
       { label: "Leave Balance", href: "/leave/balances", permission: "leave.view" },
@@ -202,10 +200,7 @@ export const NAV: NavItem[] = [
   {
     label: "Overtime",
     children: [
-      { label: "Overtime Overview", href: "/overtime", permission: "overtime.view" },
-      { label: "Overtime Requests", href: "/overtime/requests", permission: "overtime.view" },
-      { label: "Overtime Records", href: "/overtime/records", permission: "overtime.view" },
-      { label: "Overtime Calculation", href: "/overtime/calculation", permission: "overtime.review" },
+      { label: "Overtime Requests", href: "/overtime/requests", anyPermission: ["overtime.view", "overtime.review"] },
       { label: "My Overtime", href: "/me/overtime", permission: "overtime.self" },
     ],
   },

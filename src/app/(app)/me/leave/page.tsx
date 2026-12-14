@@ -1,9 +1,9 @@
 import { Tx, TInput } from "@/components/locale";
 import { requirePerm } from "@/lib/context";
 import { prisma } from "@/lib/db";
-import { cappedLeaveAllowance, cappedLeaveRemaining, carryIn, leaveRemaining, policyEntitled } from "@/lib/domain";
 import { monthBounds, todayJakarta } from "@/lib/format";
 import { ensureLeaveCatalog } from "@/server/leave-catalog";
+import { leaveMonitor } from "@/server/leave-balance";
 import Link from "next/link";
 import { cancelLeaveAction, leaveAction } from "@/app/actions";
 import { statusLabel } from "@/lib/status";
@@ -27,13 +27,8 @@ export default async function MyLeavePage({ searchParams }: { searchParams: Prom
     include: { leaveType: true },
     orderBy: { createdAt: "desc" },
   });
-  const balances = await prisma.leaveBalance.findMany({ where: { employeeId: ctx.employeeId }, include: { leaveType: true } });
-  const approvedTotals = await prisma.leaveRequest.groupBy({
-    by: ["leaveTypeId"],
-    where: { employeeId: ctx.employeeId, status: "APPROVED" },
-    _sum: { days: true },
-  });
-  const approvedByType = new Map(approvedTotals.map((row) => [row.leaveTypeId, row._sum.days ?? 0]));
+  const monitored = await leaveMonitor({ companyId: ctx.companyId, where: { id: ctx.employeeId }, year: Number(todayJakarta().slice(0, 4)) });
+  const byType = new Map((monitored.people[0]?.lines || []).map((row) => [row.leaveTypeId, row]));
   const today = todayJakarta();
   const year = Number(today.slice(0, 4));
   const month = today.slice(0, 7);
@@ -85,47 +80,35 @@ export default async function MyLeavePage({ searchParams }: { searchParams: Prom
           {types.map((type, index) => {
             const rows = openLeave.filter((row) => row.leaveTypeId === type.id);
             const color = BALANCE_COLORS[index % BALANCE_COLORS.length];
-            const eventCap = cappedLeaveAllowance(type);
-            const recorded = approvedByType.get(type.id) ?? 0;
-            if (type.balanceMode === "NONE" && !eventCap) {
+            const snapshot = byType.get(type.id);
+            if (!snapshot || snapshot.status === "open") {
               return (
                 <div className="meter" key={type.id}>
                   <div className="meter-top"><span>{text(type.name)}</span><strong>{text("No fixed quota")}</strong></div>
                   <div className="meter-track"><div className="meter-fill" style={{ width: "100%", background: color }} /></div>
                   <p className="hint">{text("According to company policy")}</p>
-                  {recorded > 0 ? <p className="hint">{ctx.locale === "id" ? `${recorded} hari tercatat pada pengajuan yang disetujui.` : `${recorded} day${recorded === 1 ? "" : "s"} recorded on approved requests.`}</p> : null}
+                  {snapshot && snapshot.used > 0 ? <p className="hint">{ctx.locale === "id" ? `${snapshot.used} hari tercatat pada pengajuan yang disetujui.` : `${snapshot.used} day${snapshot.used === 1 ? "" : "s"} recorded on approved requests.`}</p> : null}
                 </div>
               );
             }
-            const balance = balances.find((row) => row.leaveTypeId === type.id && row.year === (eventCap ? 0 : year));
-            const previous = balances.find((row) => row.leaveTypeId === type.id && row.year === year - 1);
-            const entitled = eventCap ? eventCap.entitled : policyEntitled({ mode: type.balanceMode, quotaDays: type.quotaDays, quotaPeriod: type.quotaPeriod, accrualRate: type.accrualRate, asOf: today });
-            const approvedRows = rows.filter((row) => row.status === "APPROVED" && (type.quotaPeriod === "MONTHLY" ? row.startDate.startsWith(month) : true));
-            const used = eventCap
-              ? balance?.used ?? recorded
-              : type.quotaPeriod === "MONTHLY"
-                ? approvedRows.reduce((sum, row) => sum + row.days, 0)
-                : balance?.used ?? 0;
-            const remaining = eventCap
-              ? cappedLeaveRemaining(entitled, used)
-              : leaveRemaining({
-                mode: type.balanceMode,
-                entitled,
-                used,
-                carryIn: type.quotaPeriod === "MONTHLY" ? 0 : carryIn(previous ?? null, type.carryForwardDays),
-                expiryMonth: type.expiryMonth,
-                expiryDate: type.expiryDate,
-                asOf: today,
-              });
-            const width = entitled > 0 ? Math.max(0, Math.min(100, (remaining / entitled) * 100)) : 0;
+            if (snapshot.status === "ineligible") {
+              return (
+                <div className="meter" key={type.id}>
+                  <div className="meter-top"><span>{text(type.name)}</span><strong>{text("No leave entitlement yet")}</strong></div>
+                  <div className="meter-track"><div className="meter-fill" style={{ width: "0%", background: color }} /></div>
+                  <p className="hint">{text("No leave entitlement yet")}</p>
+                </div>
+              );
+            }
             const pending = rows.filter((row) => row.status === "PENDING" && (type.quotaPeriod === "MONTHLY" ? row.startDate.startsWith(month) : true)).reduce((sum, row) => sum + row.days, 0);
-            const forecast = Math.max(0, remaining - pending);
-            const unit = eventCap?.calendar ? (ctx.locale === "id" ? "hari kalender" : "calendar days") : (ctx.locale === "id" ? "hari" : "days");
+            const forecast = Math.max(0, (snapshot.remaining || 0) - pending);
+            const width = snapshot.quota && snapshot.quota > 0 ? Math.max(0, Math.min(100, ((snapshot.remaining || 0) / snapshot.quota) * 100)) : 0;
+            const unit = snapshot.unit === "calendar" ? (ctx.locale === "id" ? "hari kalender" : "calendar days") : (ctx.locale === "id" ? "hari" : "days");
             return (
               <div className="meter" key={type.id}>
-                <div className="meter-top"><span>{text(type.name)}</span><strong>{ctx.locale === "id" ? `${remaining} ${unit} tersisa` : `${remaining} ${unit} left`}</strong></div>
+                <div className="meter-top"><span>{text(type.name)}</span><strong>{ctx.locale === "id" ? `${snapshot.remaining} ${unit} tersisa` : `${snapshot.remaining} ${unit} left`}</strong></div>
                 <div className="meter-track"><div className="meter-fill" style={{ width: `${width}%`, background: color }} /></div>
-                <p className="hint">{ctx.locale === "id" ? `${used} dari ${entitled} ${unit} digunakan` : `${used} of ${entitled} ${unit} used`}</p>
+                <p className="hint">{ctx.locale === "id" ? `${snapshot.used} dari ${snapshot.quota} ${unit} digunakan` : `${snapshot.used} of ${snapshot.quota} ${unit} used`}</p>
                 {pending > 0 ? <p className="hint">{ctx.locale === "id" ? `Jika ${pending} hari yang masih menunggu disetujui, sisa ${forecast} sampai akhir ${year}.` : `If the ${pending} day${pending === 1 ? "" : "s"} still waiting are approved, ${forecast} remain until the end of ${year}.`}</p> : null}
               </div>
             );

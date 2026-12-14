@@ -350,8 +350,11 @@ export async function submitLeave(ctx: Ctx, input: { leaveTypeId: string; startD
     throw new Error(`This leave allows at most ${type.quotaDays} working days in one request.`);
   }
   const eventCap = cappedLeaveAllowance(type);
-  if (eventCap && days > await eventRemaining(employee.id, type.id, eventCap.entitled)) {
-    throw new Error("The available balance is not enough for this request.");
+  if (eventCap) {
+    const pending = await pendingLeaveDays(employee.id, type.id, input.startDate, "EVENT");
+    if (days + pending > await eventRemaining(employee.id, type.id, eventCap.entitled)) {
+      throw new Error("The available balance is not enough for this request.");
+    }
   }
   const existing = await prisma.leaveRequest.findMany({
     where: { employeeId: employee.id, status: { in: ["PENDING", "APPROVED", "CANCEL_PENDING"] } },
@@ -365,10 +368,11 @@ export async function submitLeave(ctx: Ctx, input: { leaveTypeId: string; startD
     const balance = await ensureBalance(employee.id, type.id, year, entitled);
     const previous = await prisma.leaveBalance.findUnique({ where: { employeeId_leaveTypeId_year: { employeeId: employee.id, leaveTypeId: type.id, year: year - 1 } } });
     const used = await quotaUsed(employee.id, type, input.startDate, balance.used);
+    const pending = type.quotaPeriod === "MONTHLY" ? 0 : await pendingLeaveDays(employee.id, type.id, input.startDate, "YEARLY");
     const remaining = leaveRemaining({
       mode: type.balanceMode,
       entitled,
-      used,
+      used: used + pending,
       carryIn: type.quotaPeriod === "MONTHLY" ? 0 : carryIn(previous, type.carryForwardDays),
       expiryMonth: type.expiryMonth,
       expiryDate: type.expiryDate,
@@ -531,6 +535,20 @@ export async function decideLeave(ctx: Ctx, requestId: string, decision: "APPROV
   const owner = await prisma.user.findFirst({ where: { employeeId: request.employeeId } });
   if (owner) await notify(owner.id, `Leave ${decision.toLowerCase()}`, note || request.leaveType.name, "/me/leave");
   await audit(ctx, "leave.decide", "LeaveRequest", request.id, decision);
+}
+
+async function pendingLeaveDays(employeeId: string, leaveTypeId: string, startDate: string, period: "YEARLY" | "EVENT") {
+  const year = yearOf(startDate);
+  const rows = await prisma.leaveRequest.findMany({
+    where: {
+      employeeId,
+      leaveTypeId,
+      status: "PENDING",
+      ...(period === "YEARLY" ? { startDate: { gte: `${year}-01-01`, lte: `${year}-12-31` } } : {}),
+    },
+    select: { days: true },
+  });
+  return rows.reduce((sum, row) => sum + row.days, 0);
 }
 
 async function quotaUsed(employeeId: string, type: { id: string; quotaPeriod: string }, startDate: string, yearlyUsed: number, statuses = ["PENDING", "APPROVED", "CANCEL_PENDING"]) {

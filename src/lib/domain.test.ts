@@ -43,6 +43,8 @@ import {
   withinComingDays,
   loanInstallment,
   serviceMonths,
+  quotaLeaveEligible,
+  leaveBalanceKind,
   clockOutIsEarly,
   halfDayTimeError,
   planEmployeeImport,
@@ -366,6 +368,18 @@ describe("Indonesian leave and loans", () => {
     expect(calendarDays("2026-03-01", "2026-05-31")).toBe(92);
     expect(serviceMonths("2025-06-02", "2026-06-01")).toBe(11);
     expect(serviceMonths("2025-06-02", "2026-06-02")).toBe(12);
+    expect(quotaLeaveEligible("2025-06-02", 12, "2026-06-01")).toBe(false);
+    expect(quotaLeaveEligible("2025-06-02", 12, "2026-06-02")).toBe(true);
+    expect(quotaLeaveEligible("", 0, "2026-06-02")).toBe(true);
+    expect(quotaLeaveEligible("", 12, "2026-06-02")).toBe(false);
+    const kinds = Object.fromEntries(LEAVE_CATALOG.map((item) => [item.name, leaveBalanceKind(item)]));
+    expect(kinds["Annual leave"]).toBe("periodic");
+    expect(kinds["Cuti haid"]).toBe("periodic");
+    expect(kinds["Cuti menikah"]).toBe("event");
+    expect(kinds["Cuti ibadah haji"]).toBe("event");
+    expect(kinds["Cuti melahirkan"]).toBe("event");
+    expect(kinds["Sick leave"]).toBe("open");
+    expect(kinds["Permission"]).toBe("open");
     expect(loanInstallment(1_000_000, 3)).toBe(333_334);
     expect(payrollMonth({ name: "Payroll 2026-12", startDate: "2026-11-26", endDate: "2026-12-25" })).toBe("2026-12");
     expect(loanSchedule(5_000_000, 2, "2026-12")).toEqual([{ month: "2026-12", amount: 2_500_000 }, { month: "2027-01", amount: 2_500_000 }]);

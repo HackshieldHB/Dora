@@ -68,7 +68,7 @@ function employeePatch(raw: string): Prisma.EmployeeUpdateInput {
 export async function applyDueChanges(companyId: string) {
   const today = todayJakarta();
   const events = await prisma.employmentEvent.findMany({
-    where: { applied: false, effectiveDate: { lte: today }, employee: { companyId } },
+    where: { applied: false, cancelled: false, effectiveDate: { lte: today }, employee: { companyId } },
   });
   for (const event of events) {
     const after = employeePatch(event.afterJson);

@@ -273,6 +273,7 @@ model EmploymentEvent {
   beforeJson    String
   afterJson     String
   applied       Boolean  @default(true)
+  cancelled     Boolean  @default(false)
   actorId       String
   createdAt     DateTime @default(now())
 }

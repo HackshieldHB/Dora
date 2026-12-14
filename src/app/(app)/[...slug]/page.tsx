@@ -11,7 +11,9 @@ import { publicHolidays } from "@/lib/holidays";
 import { ensureNationalHolidays } from "@/server/holidays";
 import { YearCalendar } from "@/components/year-calendar";
 import { OvertimePolicyFields } from "@/components/overtime-policy-fields";
-import { OvertimeBasis } from "@/components/overtime-basis";
+import { OvertimeBoard, type OvertimeRow } from "@/components/overtime-board";
+import { LeaveBalances } from "@/components/leave-balances";
+import { leaveMonitor } from "@/server/leave-balance";
 import { permissionLabelList } from "@/lib/permissions";
 import { kpiAchievement, ruleDiff, ruleForDate, storedTaxShare } from "@/lib/domain";
 import { statutoryRuleLine } from "@/server/payroll";
@@ -45,7 +47,7 @@ import { ShiftBoard } from "@/components/shift-board";
 import {
   adjustmentAction, adjustmentPeriodAction, attendancePolicyAction, companyAction,
   correctionAction, delegationAction, extraAction, finalizeAction, holidayAction, jointHolidayAction, leaveCancelDecisionAction, claimDecisionAction,
-  leaveDecisionAction, leaveTypeAction, overtimeDecisionAction, overtimePolicyAction, overtimeReviewAction, deleteShiftAction, deleteScheduleAction,
+  leaveDecisionAction, leaveTypeAction, overtimeDecisionAction, overtimePolicyAction, deleteShiftAction, deleteScheduleAction,
   payrollDecisionAction, periodAction, platformRuleAction, processAction, profileDecisionAction, offsiteDecisionAction, loanDecisionAction, kpiDecisionAction, kpiEvalDecisionAction, swapDecisionAction, timesheetDecisionAction,
   publishAction, resendPayslipAction, roleAction, scheduleAction, securityAction, shiftAction, submitPayrollAction, checkRegulatoryAction, decideRuleAction,
   tenantAction, userAction,
@@ -83,11 +85,7 @@ export default async function ModulePage({ params, searchParams }: { params: Pro
     const tab = key.endsWith("positions") || query.tab === "positions" ? "positions" : key.endsWith("structure") || query.tab === "structure" ? "structure" : query.tab === "levels" ? "levels" : "divisions";
     return <div><PageTitle title="Organization Management" subtitle="Divisions, positions, and the reporting line stay separate. The chart reads the direct supervisor already stored for each person." />{banner}<OrgWorkspace tab={tab} locale={ctx.locale} canManage={hasPerm(ctx, "organization.manage")} departments={data.departments} levels={data.levels} positions={data.positions.map((row) => ({ id: row.id, name: row.name, levelId: row.levelId || "", levelName: row.level?.name || "", levelActive: row.level?.active ?? true }))} people={data.employees.map((row) => ({ id: row.id, fullName: row.fullName, managerId: row.managerId, department: data.departments.find((item) => item.id === row.departmentId)?.name || "", position: data.positions.find((item) => item.id === row.positionId)?.name || "" }))} /></div>;
   }
-  if (key === "attendance" && hasPerm(ctx, "attendance.view")) {
-    const today = new Date().toISOString().slice(0, 10);
-    const rows = await prisma.attendanceRecord.findMany({ where: { companyId, employee: employeeWhere(ctx), workDate: query.date || today }, include: { employee: true } });
-    return <div><PageTitle title="Attendance Overview" subtitle="Daily figures use the selected date. Approved leave is not counted as absent." />{banner}<form className="toolbar"><label className="field"><Tx text={"Date"} /><TInput name="date" type="date" defaultValue={query.date || today} /></label><div className="toolbar-actions"><button className="btn"><Tx text={"Show day"} /></button></div></form><div className="card stat-card tone-blue">{translate(ctx.locale, "Records on")} {query.date || today}: {rows.length}</div><div className="card table-wrap"><table><thead><tr><th><Tx text={"Employee"} /></th><th><Tx text={"Status"} /></th><th><Tx text={"In"} /></th><th><Tx text={"Out"} /></th><th><Tx text={"Clock-in photo"} /></th><th><Tx text={"Clock-out photo"} /></th></tr></thead><tbody>{rows.map((row) => <tr key={row.id}><td>{row.employee.fullName}</td><td><Status value={row.status} /></td><td>{row.clockInAt}</td><td>{row.clockOutAt}</td>{photoCell(row.inPhotoId, row.inLocationCheck)}{photoCell(row.outPhotoId, row.outLocationCheck)}</tr>)}</tbody></table></div></div>;
-  }
+  if (key === "attendance" && hasPerm(ctx, "attendance.view")) redirect(query.date ? `/attendance/records?date=${query.date}` : "/attendance/records");
   if (key === "attendance/records" && hasPerm(ctx, "attendance.view")) {
     const rows = await prisma.attendanceRecord.findMany({ where: { companyId, employee: employeeWhere(ctx), ...(query.date ? { workDate: query.date } : {}) }, include: { employee: true }, orderBy: { workDate: "desc" }, take: 100 });
     return <div><PageTitle title="Attendance Records" />{banner}<form className="toolbar"><label className="field"><Tx text={"Date"} /><TInput name="date" type="date" defaultValue={query.date || ""} /></label><div className="toolbar-actions"><button className="btn"><Tx text={"Apply"} /></button></div></form><div className="card table-wrap">{rows.length === 0 ? <p><Tx text={"No attendance records."} /></p> : <table><thead><tr><th><Tx text={"Date"} /></th><th><Tx text={"Employee"} /></th><th><Tx text={"Status"} /></th><th><Tx text={"In"} /></th><th><Tx text={"Out"} /></th><th><Tx text={"Where"} /></th><th><Tx text={"Reference"} /></th><th><Tx text={"Late"} /></th><th><Tx text={"Clock-in photo"} /></th><th><Tx text={"Clock-out photo"} /></th></tr></thead><tbody>{rows.map((row) => <tr key={row.id}><td>{row.workDate}</td><td>{row.employee.fullName}</td><td>{row.source === "TRAVEL" ? <Status value="PRESENT" label="Present – Business travel" /> : <Status value={row.status} />}</td><td>{row.clockInAt}</td><td>{row.clockOutAt}</td><td>{row.source === "TRAVEL" ? <Tx text={"Business travel"} /> : row.shiftName || row.source}</td><td>{row.requestId || "—"}</td><td>{row.lateMinutes}</td>{photoCell(row.inPhotoId, row.inLocationCheck)}{photoCell(row.outPhotoId, row.outLocationCheck)}</tr>)}</tbody></table>}</div></div>;
@@ -148,8 +146,10 @@ export default async function ModulePage({ params, searchParams }: { params: Pro
       </div>
     );
   }
+  if (key === "leave") redirect("/leave/requests");
   if (key.startsWith("leave") && (hasPerm(ctx, "leave.view") || hasPerm(ctx, "leave.self") || hasPerm(ctx, "leave.manage"))) return <LeaveModule path={key} companyId={companyId} ctxPerm={ctx} query={query} banner={banner} />;
-  if (key.startsWith("overtime")) return <OvertimeModule path={key} companyId={companyId} ctx={ctx} banner={banner} />;
+  if (key === "overtime" || key === "overtime/records" || key === "overtime/calculation") redirect("/overtime/requests");
+  if (key.startsWith("overtime")) return <OvertimeModule path={key} companyId={companyId} ctx={ctx} query={query} banner={banner} />;
   if (key.startsWith("payroll")) return <PayrollModule path={key} companyId={companyId} ctx={ctx} query={query} banner={banner} data={data} />;
   if (key.startsWith("tax") || key === "platform/rules") return <TaxModule path={key} companyId={companyId} ctx={ctx} banner={banner} query={query} />;
   if (key.startsWith("approvals") && (hasPerm(ctx, "approvals.view") || hasPerm(ctx, "approvals.act") || hasPerm(ctx, "approvals.delegate"))) return <ApprovalModule path={key} companyId={companyId} ctx={ctx} banner={banner} data={data} query={query} />;
@@ -173,21 +173,84 @@ async function LeaveModule({ path, companyId, ctxPerm, query, banner }: { path: 
     return <div><PageTitle title="Leave Policy" subtitle="Each leave type keeps its own half-day, attachment, paid, and quota settings. Saving a change does not rewrite requests that were already submitted." />{banner}<LeavePolicyEditor canManage={hasPerm(ctxPerm, "leave.manage")} action={leaveTypeAction} types={types.map((type) => ({ id: type.id, name: type.name, balanceMode: type.balanceMode, quotaDays: type.quotaDays, quotaPeriod: type.quotaPeriod, accrualRate: type.accrualRate, requiresAttachment: type.requiresAttachment, paid: type.paid, allowHalfDay: type.allowHalfDay, carryForwardDays: type.carryForwardDays, expiryDate: type.expiryDate }))} /></div>;
   }
   if (path === "leave/balances") {
-    const balances = await prisma.leaveBalance.findMany({ where: { employee: employeeWhere(ctxPerm) }, include: { employee: true, leaveType: true } });
-    return <div><PageTitle title="Leave Balance" />{banner}<div className="card table-wrap">{balances.length === 0 ? <p className="empty"><Tx text={"No leave balances in this scope."} /></p> : <table><thead><tr><th><Tx text={"Employee"} /></th><th><Tx text={"Type"} /></th><th><Tx text={"Year"} /></th><th className="num"><Tx text={"Remaining"} /></th></tr></thead><tbody>{balances.map((row) => <tr key={row.id}><td>{row.employee.fullName}</td><td><Tx text={row.leaveType.name} /></td><td>{row.year === 0 ? <Tx text="Per event" /> : row.year}</td><td className="num">{row.entitled - row.used}</td></tr>)}</tbody></table>}</div></div>;
+    const today = todayJakarta();
+    const requested = Number(query.year);
+    const year = Number.isInteger(requested) && requested >= 2000 && requested <= 2100 ? requested : Number(today.slice(0, 4));
+    const monitored = await leaveMonitor({ companyId, where: employeeWhere(ctxPerm), year });
+    return <div><PageTitle title="Leave Balance" subtitle="Monitor leave entitlement and the balance of every employee." />{banner}<LeaveBalances locale={ctxPerm.locale} people={monitored.people} departments={monitored.departments} types={monitored.types} query={query} /></div>;
   }
   const heading = path === "leave/history" ? "Leave History" : path === "leave/requests" ? "Leave Requests" : path === "leave/permission" ? "Permission & Sick Leave" : "Leave Overview";
   return <div><PageTitle title={heading} />{banner}<form className="toolbar"><label className="field"><Tx text={"Status"} /><select name="status" defaultValue={query.status || ""}><option value=""><Tx text={"Any status"} /></option><option value="PENDING"><Tx text={"Pending"} /></option><option value="APPROVED"><Tx text={"Approved"} /></option><option value="REJECTED"><Tx text={"Rejected"} /></option><option value="RETURNED"><Tx text={"Returned"} /></option><option value="CANCELLED"><Tx text={"Cancelled"} /></option></select></label><div className="toolbar-actions"><button className="btn"><Tx text={"Apply"} /></button></div></form><div className="card table-wrap">{requests.length === 0 ? <p><Tx text={"No leave requests in this view."} /></p> : <table><thead><tr><th><Tx text={"Employee"} /></th><th><Tx text={"Type"} /></th><th><Tx text={"Dates"} /></th><th><Tx text={"Days"} /></th><th><Tx text={"Status"} /></th></tr></thead><tbody>{requests.map((row) => <tr key={row.id}><td>{row.employee.fullName}</td><td><Tx text={row.leaveType.name} /></td><td>{row.startDate} – {row.endDate}{row.halfDay ? ` · ${translate(ctxPerm.locale, "Half day")} ${row.halfStart}–${row.halfEnd}` : ""}</td><td>{row.days}</td><td><Status value={row.status} /></td></tr>)}</tbody></table>}</div></div>;
 }
 
-async function OvertimeModule({ path, companyId, ctx, banner }: { path: string; companyId: string; ctx: Awaited<ReturnType<typeof requireUser>>; banner: React.ReactNode }) {
+function jakartaDay(value: Date) {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Jakarta" }).format(value);
+}
+
+function spanMinutes(start: string, end: string) {
+  const parts = (value: string) => {
+    const [hour, minute] = value.split(":").map(Number);
+    return (hour || 0) * 60 + (minute || 0);
+  };
+  let diff = parts(end) - parts(start);
+  if (diff < 0) diff += 24 * 60;
+  return diff;
+}
+
+async function OvertimeModule({ path, companyId, ctx, query, banner }: { path: string; companyId: string; ctx: Awaited<ReturnType<typeof requireUser>>; query: Record<string, string | undefined>; banner: React.ReactNode }) {
   if (!hasPerm(ctx, "overtime.view") && !hasPerm(ctx, "overtime.review") && !hasPerm(ctx, "overtime.configure")) return notFound();
   if (path === "overtime/policy") {
     const policy = await prisma.overtimePolicy.findUnique({ where: { companyId } });
     return <div><PageTitle title="Overtime Policy" subtitle="The hourly divisor and multiplier are company policy fields. They are not a hidden statutory formula." />{banner}<form action={overtimePolicyAction} className="card stack-form"><label><TInput name="allowBefore" type="checkbox" defaultChecked={policy?.allowBefore} /> <Tx text={"Allow request before the shift"} /></label><label><TInput name="allowAfter" type="checkbox" defaultChecked={policy?.allowAfter ?? true} /> <Tx text={"Allow request after the shift"} /></label><OvertimePolicyFields policy={policy} /><label className="field"><Tx text={"Max hours per day"} /><TInput name="maxHoursPerDay" type="number" step="0.5" defaultValue={policy?.maxHoursPerDay ?? 0} /></label><label className="field"><Tx text={"Meal allowance (Rp)"} /><TInput name="mealAllowance" type="number" min={0} defaultValue={policy?.mealAllowance ?? 0} /></label><p className="hint"><Tx text={"Paid once per approved overtime day, as an earning adjustment. Zero means no meal allowance. The pay formula itself does not change."} /></p><label className="field"><Tx text={"Rounding minutes"} /><TInput name="roundingMinutes" type="number" defaultValue={policy?.roundingMinutes ?? 1} /></label><label><TInput name="submitLimitEnabled" type="checkbox" defaultChecked={policy?.submitLimitEnabled ?? false} /> <Tx text={"Enable an overtime submission limit"} /></label><label className="field"><Tx text={"Maximum days after the overtime date"} /><TInput name="submitLimitDays" type="number" min={0} defaultValue={policy?.submitLimitDays ?? 0} /></label>{hasPerm(ctx, "overtime.configure") ? <button className="btn"><Tx text={"Save policy"} /></button> : null}</form></div>;
   }
-  const rows = await prisma.overtimeRequest.findMany({ where: { companyId, employee: employeeWhere(ctx), ...(path === "overtime/calculation" ? { status: "APPROVED" } : {}) }, include: { employee: true }, orderBy: { workDate: "desc" } });
-  return <div><PageTitle title={path === "overtime/calculation" ? "Overtime Calculation" : path === "overtime/records" ? "Overtime Records" : path === "overtime/requests" ? "Overtime Requests" : "Overtime Overview"} subtitle={path === "overtime/calculation" ? "HR confirms the payable amount. This does not approve the request again." : "Hours are compared with the actual clock-in and clock-out."} />{banner}<div className="grid">{rows.length === 0 ? <div className="card"><Tx text={"No overtime rows."} /></div> : rows.map((row) => <div key={row.id} className="card"><strong>{row.employee.fullName}</strong> · {row.workDate} · {row.startTime}–{row.endTime}<p><Status value={row.status} /> <Status value={row.compensationStatus} /> · {row.validMinutes} min · {formatIdr(row.compensationIdr)}</p><OvertimeBasis rateDetail={row.rateDetail} dayKind={row.dayKind} appliedRate={row.appliedRate} /><p>{row.reviewNote}</p>{path === "overtime/calculation" && row.compensationStatus === "PENDING_REVIEW" ? <form action={overtimeReviewAction}><TInput type="hidden" name="id" value={row.id} /><TInput name="note" placeholder="Review note" /><button className="btn"><Tx text={"Mark compensation reviewed"} /></button></form> : null}</div>)}</div></div>;
+  const requests = await prisma.overtimeRequest.findMany({
+    where: { companyId, employee: employeeWhere(ctx) },
+    include: { employee: { select: { fullName: true, employeeCode: true, department: { select: { name: true } } } } },
+    orderBy: [{ workDate: "desc" }, { createdAt: "desc" }],
+  });
+  const requestIds = requests.map((row) => row.id);
+  const [attendance, tasks, users] = await Promise.all([
+    requestIds.length === 0 ? [] : prisma.attendanceRecord.findMany({ where: { employeeId: { in: [...new Set(requests.map((row) => row.employeeId))] }, workDate: { in: [...new Set(requests.map((row) => row.workDate))] } }, select: { employeeId: true, workDate: true, clockInAt: true, clockOutAt: true } }),
+    requestIds.length === 0 ? [] : prisma.approvalTask.findMany({ where: { companyId, module: "OVERTIME", subjectId: { in: requestIds } }, include: { decisions: { orderBy: { createdAt: "asc" } } } }),
+    prisma.user.findMany({ where: { companyId }, select: { id: true, employee: { select: { fullName: true } } } }),
+  ]);
+  const names = new Map(users.map((user) => [user.id, user.employee?.fullName || "Approver"]));
+  const clocks = new Map(attendance.map((row) => [`${row.employeeId}|${row.workDate}`, row]));
+  const canReview = hasPerm(ctx, "overtime.review");
+  const board: OvertimeRow[] = requests.map((row) => {
+    const clock = clocks.get(`${row.employeeId}|${row.workDate}`);
+    const history = tasks.filter((task) => task.subjectId === row.id).flatMap((task) => task.decisions.map((decision) => `${jakartaDay(decision.createdAt)} · ${names.get(decision.actorId) || decision.actorId} · ${decision.decision}${decision.note ? ` · ${decision.note}` : ""}`));
+    const decided = tasks.filter((task) => task.subjectId === row.id).flatMap((task) => task.decisions).at(-1);
+    return {
+      id: row.id,
+      employeeName: row.employee.fullName,
+      employeeCode: row.employee.employeeCode,
+      department: row.employee.department?.name || "",
+      submittedOn: jakartaDay(row.createdAt),
+      workDate: row.workDate,
+      startTime: row.startTime,
+      endTime: row.endTime,
+      requestedMinutes: spanMinutes(row.startTime, row.endTime),
+      validMinutes: row.validMinutes,
+      status: row.status,
+      compensationStatus: row.compensationStatus,
+      amount: row.compensationStatus === "REVIEWED" ? row.compensationIdr : null,
+      reason: row.reason,
+      clockIn: clock?.clockInAt || "",
+      clockOut: clock?.clockOutAt || "",
+      approver: names.get(row.approverId) || "",
+      decisionNote: row.decisionNote,
+      decidedOn: decided ? jakartaDay(decided.createdAt) : "",
+      history,
+      payrollNote: row.payrollPeriodId ? "Included in payroll" : "Not posted to payroll yet",
+      dayKind: row.dayKind,
+      appliedRate: row.appliedRate,
+      rateDetail: row.rateDetail,
+      reviewNote: row.reviewNote,
+      canReview: canReview && row.status === "APPROVED" && row.compensationStatus === "PENDING_REVIEW",
+    };
+  });
+  return <div><PageTitle title="Overtime Requests" subtitle="Monitor overtime requests, approval, and the amount payroll already calculates." />{banner}<OvertimeBoard locale={ctx.locale} rows={board} query={query} /></div>;
 }
 
 function StatutoryNote({ line }: { line: Awaited<ReturnType<typeof statutoryRuleLine>> }) {

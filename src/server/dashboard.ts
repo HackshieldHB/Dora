@@ -6,6 +6,7 @@ import { remindHrDates, remindOpenClockOuts, remindStaleApprovals } from "@/lib/
 import { translate } from "@/lib/i18n";
 import { statusLabel } from "@/lib/status";
 import { employeeWhere } from "./scope";
+import { leaveMonitor } from "./leave-balance";
 
 export type DashFilters = { month: string; branchId: string; departmentId: string; locationId: string; periodId: string; payrollStatus: string };
 
@@ -98,9 +99,11 @@ export async function loadDashboard(ctx: Ctx, filters: DashFilters) {
     const row = await prisma.attendanceRecord.findUnique({ where: { employeeId_workDate: { employeeId: ctx.employeeId, workDate: today } } });
     cards.push({ id: "my_attendance", title: t("My attendance today"), value: row ? t(statusLabel(row.status)) : t("Not clocked"), hint: row?.clockInAt ? `${ctx.locale === "id" ? "Masuk" : "In"} ${row.clockInAt}` : t("Clock-in is on My Attendance"), href: "/me/attendance" });
   }
-  if (widgets.includes("leave_balance") && ctx.employeeId) {
-    const balance = await prisma.leaveBalance.findFirst({ where: { employeeId: ctx.employeeId, year: Number(today.slice(0, 4)) }, include: { leaveType: true }, orderBy: { entitled: "desc" } });
-    cards.push({ id: "leave_balance", title: t("Leave balance"), value: balance ? String(Math.max(0, balance.entitled - balance.used)) : "0", hint: balance?.leaveType.name ?? t("No balance yet"), href: "/me/leave" });
+  if (widgets.includes("leave_balance") && ctx.employeeId && ctx.companyId) {
+    const monitored = await leaveMonitor({ companyId: ctx.companyId, where: { id: ctx.employeeId }, year: Number(today.slice(0, 4)) });
+    const lines = monitored.people[0]?.lines || [];
+    const annual = lines.find((line) => line.leaveTypeName === "Annual leave") || lines.find((line) => line.kind === "periodic");
+    cards.push({ id: "leave_balance", title: t("Leave balance"), value: annual?.remaining == null ? "0" : String(annual.remaining), hint: annual && annual.status !== "ineligible" ? t(annual.leaveTypeName) : t("No leave entitlement yet"), href: "/me/leave" });
   }
   if (widgets.includes("my_requests") && ctx.employeeId) {
     const submitted = { gte: new Date(`${bounds.start}T00:00:00+07:00`), lte: new Date(`${bounds.end}T23:59:59.999+07:00`) };
