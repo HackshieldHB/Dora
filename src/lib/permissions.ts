@@ -185,18 +185,14 @@ export const NAV: NavItem[] = [
   {
     label: "Attendance & Leave",
     children: [
-      { label: "Attendance Overview", href: "/attendance", permission: "attendance.view" },
       { label: "Attendance Records", href: "/attendance/records", permission: "attendance.view" },
       { label: "Work Schedule & Shift", href: "/attendance/schedules", permission: "attendance.view" },
       { label: "Attendance Correction", href: "/attendance/corrections", permission: "attendance.correct" },
-      { label: "Attendance Policy", href: "/attendance/policy", anyPermission: ["attendance.view", "attendance.configure"] },
       { label: "Holiday Calendar", href: "/attendance/holidays", anyPermission: ["attendance.view", "attendance.self"] },
       { label: "My Attendance", href: "/me/attendance", permission: "attendance.self" },
-      { label: "Leave Overview", href: "/leave", permission: "leave.view" },
       { label: "Leave Requests", href: "/leave/requests", permission: "leave.view" },
       { label: "Permission & Sick Leave", href: "/leave/permission", permission: "leave.view" },
       { label: "Leave Balance", href: "/leave/balances", permission: "leave.view" },
-      { label: "Leave Policy", href: "/leave/policy", anyPermission: ["leave.view", "leave.self", "leave.manage"] },
       { label: "Leave History", href: "/leave/history", permission: "leave.view" },
       { label: "My Leave & Permission", href: "/me/leave", permission: "leave.self" },
     ],
@@ -204,12 +200,16 @@ export const NAV: NavItem[] = [
   {
     label: "Overtime",
     children: [
-      { label: "Overtime Overview", href: "/overtime", permission: "overtime.view" },
-      { label: "Overtime Requests", href: "/overtime/requests", permission: "overtime.view" },
-      { label: "Overtime Records", href: "/overtime/records", permission: "overtime.view" },
-      { label: "Overtime Calculation", href: "/overtime/calculation", permission: "overtime.review" },
-      { label: "Overtime Policy", href: "/overtime/policy", permission: "overtime.configure" },
+      { label: "Overtime Requests", href: "/overtime/requests", anyPermission: ["overtime.view", "overtime.review"] },
       { label: "My Overtime", href: "/me/overtime", permission: "overtime.self" },
+    ],
+  },
+  {
+    label: "Policy",
+    children: [
+      { label: "Attendance Policy", href: "/attendance/policy", anyPermission: ["attendance.view", "attendance.configure"] },
+      { label: "Leave Policy", href: "/leave/policy", anyPermission: ["leave.view", "leave.self", "leave.manage"] },
+      { label: "Overtime Policy", href: "/overtime/policy", permission: "overtime.configure" },
     ],
   },
   {
@@ -235,9 +235,7 @@ export const NAV: NavItem[] = [
     children: [
       { label: "Tax & Statutory Overview", href: "/tax", permission: "tax.view" },
       { label: "PPh 21 Management", href: "/tax/pph21", permission: "tax.view" },
-      { label: "BPJS Kesehatan", href: "/tax/bpjs-health", permission: "tax.view" },
-      { label: "BPJS Ketenagakerjaan", href: "/tax/bpjs-tk", permission: "tax.view" },
-      { label: "Tax & Statutory Configuration", href: "/tax/config", permission: "tax.configure" },
+      { label: "BPJS Components", href: "/tax/bpjs", permission: "tax.view" },
       { label: "Tax & Statutory Reports", href: "/tax/reports", permission: "tax.view" },
       { label: "Platform Statutory Rules", href: "/platform/rules", permission: "tax.platform" },
     ],
@@ -288,7 +286,6 @@ export const NAV: NavItem[] = [
     label: "Settings",
     children: [
       { label: "User Management", href: "/settings/users", permission: "settings.users" },
-      { label: "Role Management", href: "/settings/roles", permission: "settings.roles" },
       { label: "Permission Management", href: "/settings/permissions", permission: "settings.roles" },
       { label: "User Access Matrix", href: "/settings/matrix", permission: "settings.roles" },
       { label: "Security Settings", href: "/settings/security", permission: "settings.security" },
@@ -298,8 +295,9 @@ export const NAV: NavItem[] = [
   },
 ];
 
-export function visibleNav(permissions: Set<string>, hasEmployee: boolean): NavItem[] {
+export function visibleNav(permissions: Set<string>, hasEmployee: boolean, managesGoals = false): NavItem[] {
   const allow = (item: NavItem) => {
+    if (item.href === "/goals" && !managesGoals) return false;
     if (item.href?.startsWith("/me/") && !hasEmployee) return false;
     if (item.anyPermission) return item.anyPermission.some((permission) => permissions.has(permission));
     if (!item.permission) return true;

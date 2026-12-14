@@ -11,6 +11,7 @@ import { employeeWhere, requireCompany } from "./scope";
 import { usersWithPermission } from "./access";
 import { placementError } from "@/lib/placement";
 import { assertAssignableRole } from "./workflow";
+import { assertEmployeeCapacity } from "@/lib/license";
 
 const employeeInclude = {
   branch: true,
@@ -159,6 +160,126 @@ export async function saveDraft(ctx: Ctx, input: Record<string, string>, id?: st
   return employee;
 }
 
+type EmploymentSnapshot = {
+  departmentId: string | null;
+  positionId: string | null;
+  branchId: string | null;
+  locationId: string | null;
+  managerId: string | null;
+  employmentType: string;
+  contractEnd: string;
+  basicSalary: number;
+};
+
+function employmentChangeType(before: EmploymentSnapshot, after: EmploymentSnapshot) {
+  const kinds: string[] = [];
+  if (before.basicSalary !== after.basicSalary) kinds.push("SALARY");
+  if (before.positionId !== after.positionId) kinds.push("PROMOTION");
+  if (before.departmentId !== after.departmentId || before.branchId !== after.branchId || before.locationId !== after.locationId) kinds.push("TRANSFER");
+  if (before.employmentType !== after.employmentType || before.contractEnd !== after.contractEnd) kinds.push("CONTRACT");
+  if (before.managerId !== after.managerId) kinds.push("STATUS");
+  return kinds.length === 1 ? kinds[0] : "EMPLOYMENT";
+}
+
+export async function saveEmployeeEdit(ctx: Ctx, input: Record<string, string>, id: string) {
+  const current = await getEmployee(ctx, id);
+  const timing = input.timing === "date" ? "date" : "now";
+  let effectiveDate = input.effectiveDate || "";
+  if (timing === "date") {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(effectiveDate)) throw new Error("An effective date is required.");
+    if (effectiveDate < todayJakarta()) throw new Error("The effective date cannot be in the past.");
+  } else {
+    effectiveDate = todayJakarta();
+  }
+  const schedule = timing === "date" && effectiveDate > todayJakarta();
+  const canSalary = hasPerm(ctx, "employees.salary");
+  const before: EmploymentSnapshot = {
+    departmentId: current.departmentId,
+    positionId: current.positionId,
+    branchId: current.branchId,
+    locationId: current.locationId,
+    managerId: current.managerId,
+    employmentType: current.employmentType,
+    contractEnd: current.contractEnd,
+    basicSalary: current.basicSalary,
+  };
+  const after: EmploymentSnapshot = {
+    departmentId: input.departmentId || null,
+    positionId: input.positionId || null,
+    branchId: input.branchId || null,
+    locationId: input.locationId || null,
+    managerId: input.managerId || null,
+    employmentType: input.employmentType || current.employmentType,
+    contractEnd: input.contractEnd || "",
+    basicSalary: canSalary ? Number(input.basicSalary || 0) : current.basicSalary,
+  };
+  const changed = JSON.stringify(before) !== JSON.stringify(after);
+  const personal = { ...input };
+  if (schedule) {
+    personal.departmentId = current.departmentId || "";
+    personal.positionId = current.positionId || "";
+    personal.branchId = current.branchId || "";
+    personal.locationId = current.locationId || "";
+    personal.managerId = current.managerId || "";
+    personal.employmentType = current.employmentType;
+    personal.contractEnd = current.contractEnd;
+    if (canSalary) personal.basicSalary = String(current.basicSalary);
+  }
+  await saveDraft(ctx, personal, id);
+  if (!changed) return "Employee saved.";
+  if (schedule) {
+    await changeEmployment(ctx, id, {
+      changeType: employmentChangeType(before, after),
+      effectiveDate,
+      departmentId: after.departmentId || "",
+      positionId: after.positionId || "",
+      branchId: after.branchId || "",
+      locationId: after.locationId || "",
+      managerId: after.managerId || "",
+      employmentType: after.employmentType,
+      contractEnd: after.contractEnd,
+      basicSalary: canSalary ? String(after.basicSalary) : "",
+    });
+    return "The change is scheduled and will apply on the effective date.";
+  }
+  await prisma.employmentEvent.create({
+    data: {
+      employeeId: id,
+      changeType: employmentChangeType(before, after),
+      effectiveDate,
+      beforeJson: JSON.stringify(before),
+      afterJson: JSON.stringify({ ...after, status: current.status }),
+      applied: true,
+      actorId: ctx.userId,
+    },
+  });
+  await audit(ctx, "employee.employment", "Employee", id, `${employmentChangeType(before, after)} ${effectiveDate}`);
+  return "The change is applied.";
+}
+
+export async function cancelScheduledEmployment(ctx: Ctx, employeeId: string, eventId: string) {
+  if (!hasPerm(ctx, "employees.manage")) throw new Error("You do not have permission to change employment.");
+  const employee = await getEmployee(ctx, employeeId);
+  const event = employee.events.find((row) => row.id === eventId);
+  if (!event || event.applied || event.cancelled || event.changeType === "OFFBOARDING" || event.effectiveDate <= todayJakarta()) {
+    throw new Error("That scheduled change can no longer be cancelled.");
+  }
+  await prisma.employmentEvent.update({ where: { id: event.id }, data: { cancelled: true } });
+  await prisma.employmentEvent.create({
+    data: {
+      employeeId,
+      changeType: "CANCELLED",
+      effectiveDate: todayJakarta(),
+      beforeJson: event.afterJson,
+      afterJson: JSON.stringify({ cancelledEventId: event.id, effectiveDate: event.effectiveDate }),
+      applied: true,
+      actorId: ctx.userId,
+    },
+  });
+  await audit(ctx, "employee.employment.cancel", "Employee", employeeId, event.effectiveDate);
+  return "The scheduled change was cancelled.";
+}
+
 export async function activationGaps(ctx: Ctx, id: string) {
   const employee = await getEmployee(ctx, id);
   const companyId = requireCompany(ctx);
@@ -187,6 +308,7 @@ export async function activateEmployee(ctx: Ctx, id: string) {
   const { gaps, employee: draft } = await activationGaps(ctx, id);
   if (gaps.length) throw new Error(`Activation is blocked until these fields are complete: ${gaps.join(", ")}.`);
   if (draft.basicSalary <= 0) throw new Error("Basic salary is required before the employee can be activated.");
+  await assertEmployeeCapacity();
   const employee = await prisma.employee.update({ where: { id }, data: { status: "ACTIVE" } });
   await prisma.employmentEvent.create({
     data: {

@@ -3,15 +3,16 @@
 import { assertPerm, getCtx, isNextRedirect, requireUser } from "@/lib/context";
 import { checked, chosen, decimal, integer, text } from "@/lib/format";
 import { act } from "@/server/flash";
-import { changeOwnPassword, checkRegulatoryUpdate, createTenant, decideStatutoryRule, deleteAssignment, deleteShift, replaceTemporaryPassword, resetPassword, saveAssignment, saveAttendancePolicy, saveBranch, saveCompanyProfile, saveComponent, saveDelegation, saveDepartment, saveExtra, saveHoliday, saveLeaveType, saveLocation, saveOvertimePolicy, savePeriod, savePlatformRule, savePosition, saveRole, saveSecurity, saveShift, saveStatutoryChoice, saveUser, setRoleActive } from "@/server/admin";
-import { activateEmployee, addDocument, addOwnDocument, changeEmployment, decideContract, decideProfileChange, inviteEmployee, offboardEmployee, saveDraft, setPayslipPin, updateOwnProfile } from "@/server/people";
+import { changeOwnPassword, checkRegulatoryUpdate, createTenant, decideStatutoryRule, deleteAssignment, deletePositionLevel, deleteShift, replaceTemporaryPassword, resetPassword, saveAssignment, saveAttendancePolicy, saveBranch, saveCompanyProfile, saveComponent, saveDelegation, saveDepartment, saveExtra, saveHoliday, saveLeaveType, saveLocation, saveOvertimePolicy, savePeriod, savePlatformRule, savePosition, savePositionLevel, saveRole, saveSecurity, saveShift, saveStatutoryChoice, saveUser, setRoleActive } from "@/server/admin";
+import { activateEmployee, addDocument, addOwnDocument, cancelScheduledEmployment, changeEmployment, decideContract, decideProfileChange, inviteEmployee, offboardEmployee, saveDraft, saveEmployeeEdit, setPayslipPin, updateOwnProfile } from "@/server/people";
 import { applyEmployeeImport, cancelEmployeeImport, stageEmployeeImport } from "@/server/import";
 import { redirect } from "next/navigation";
 import { addAdjustment, decidePayroll, finalizePayroll, openAdjustmentPeriod, processPayroll, publishPayslips, resendPayslips, submitPayroll } from "@/server/payroll";
 import { cancelLeave, clock, correctAttendance, decideLeave, decideLeaveCancel, decideOvertime, resubmitLeave, resubmitOvertime, reviewOvertimeCompensation, submitLeave, submitOvertime } from "@/server/time";
-import { cancelTravel, createGoal, decideClaim, decideLoan, decideOffsite, postClaim, postLoanInstallment, reviseGoal, saveBenefits, saveTravelDay, submitClaim, submitGoal, submitLoan, submitOffsite, submitTravel, updateGoal } from "@/server/workforce";
+import { cancelTravel, createGoal, decideClaim, decideKpi, decideKpiEval, decideLoan, decideOffsite, postClaim, postLoanInstallment, reviewKpi, reviseAssignedKpi, reviseGoal, saveBenefits, saveTravelDay, submitClaim, submitGoal, submitKpi, submitLoan, submitOffsite, submitTravel, updateGoal } from "@/server/workforce";
 import { assignParticipant, cancelTraining, createTraining, markAttendance, registerTraining, removeParticipant, submitEvaluation, updateTraining, uploadCertificate } from "@/server/training";
 import { prisma } from "@/lib/db";
+import { saveEmployeeTaxShare, saveTaxShareDefault } from "@/server/tax-share";
 import { verifyPassword } from "@/lib/password";
 import { createHash, randomBytes } from "crypto";
 import { cookies } from "next/headers";
@@ -28,11 +29,16 @@ export async function saveEmployeeAction(formData: FormData) {
   await act(path, async () => {
     const ctx = await assertPerm("employees.manage");
     const input = Object.fromEntries([...formData.entries()].filter((entry): entry is [string, string] => typeof entry[1] === "string"));
-    const employee = await saveDraft(ctx, input, id || undefined);
+    if (!id) {
+      const employee = await saveDraft(ctx, input);
+      const draftNote = "Draft saved. HR will complete payroll details and activate the employee.";
+      const message = ctx.permissions.has("employees.activate") ? "Draft saved. The employee is not active and has no ESS access." : draftNote;
+      const { redirect } = await import("next/navigation");
+      redirect(`/employees/${employee.id}?ok=${encodeURIComponent(message)}`);
+    }
+    const message = await saveEmployeeEdit(ctx, input, id);
     const { redirect } = await import("next/navigation");
-    const draftNote = "Draft saved. HR will complete payroll details and activate the employee.";
-    const message = id ? "Employee saved." : ctx.permissions.has("employees.activate") ? "Draft saved. The employee is not active and has no ESS access." : draftNote;
-    redirect(`/employees/${employee.id}?ok=${encodeURIComponent(message)}`);
+    redirect(`/employees/${id}?ok=${encodeURIComponent(message)}`);
   });
 }
 
@@ -69,7 +75,12 @@ export async function inviteAction(formData: FormData) {
 
 export async function employmentAction(formData: FormData) {
   const id = text(formData.get("id"));
-  await act(`/employees/${id}/employment`, async () => changeEmployment(await assertPerm("employees.manage"), id, Object.fromEntries([...formData.entries()].map(([key, value]) => [key, String(value)]))));
+  await act(`/employees/${id}`, async () => changeEmployment(await assertPerm("employees.manage"), id, Object.fromEntries([...formData.entries()].map(([key, value]) => [key, String(value)]))));
+}
+
+export async function cancelEmploymentAction(formData: FormData) {
+  const id = text(formData.get("employeeId"));
+  await act(`/employees/${id}`, async () => cancelScheduledEmployment(await assertPerm("employees.manage"), id, text(formData.get("eventId"))));
 }
 
 export async function offboardAction(formData: FormData) {
@@ -116,11 +127,28 @@ export async function locationAction(formData: FormData) {
 }
 
 export async function departmentAction(formData: FormData) {
-  await act("/organization/manage?tab=divisions", async () => saveDepartment(await assertPerm("organization.manage"), { name: text(formData.get("name")), parentId: text(formData.get("parentId")), effectiveDate: text(formData.get("effectiveDate")), maxOnLeave: integer(formData.get("maxOnLeave")) }));
+  await act("/organization/manage?tab=divisions", async () => saveDepartment(await assertPerm("organization.manage"), { id: text(formData.get("id")), name: text(formData.get("name")), parentId: text(formData.get("parentId")), effectiveDate: text(formData.get("effectiveDate")), maxOnLeave: integer(formData.get("maxOnLeave")) }));
+}
+
+export async function positionLevelAction(formData: FormData) {
+  await act("/organization/manage?tab=levels", async () => savePositionLevel(await assertPerm("organization.manage"), {
+    id: text(formData.get("id")),
+    name: text(formData.get("name")),
+    rank: integer(formData.get("rank")),
+    active: text(formData.get("active")) !== "no",
+  }));
+}
+
+export async function deletePositionLevelAction(formData: FormData) {
+  await act("/organization/manage?tab=levels", async () => deletePositionLevel(await assertPerm("organization.manage"), text(formData.get("id"))));
 }
 
 export async function positionAction(formData: FormData) {
-  await act("/organization/manage?tab=positions", async () => savePosition(await assertPerm("organization.manage"), text(formData.get("name"))));
+  await act("/organization/manage?tab=positions", async () => savePosition(await assertPerm("organization.manage"), {
+    id: text(formData.get("id")),
+    name: text(formData.get("name")),
+    levelId: text(formData.get("levelId")),
+  }));
 }
 
 export async function shiftAction(formData: FormData) {
@@ -174,7 +202,13 @@ export async function jointHolidayAction(formData: FormData) {
 }
 
 export async function attendancePolicyAction(formData: FormData) {
-  await act("/attendance/policy", async () => saveAttendancePolicy(await assertPerm("attendance.configure"), integer(formData.get("graceMinutes")), integer(formData.get("lateDeductionPerMinute"))));
+  await act("/attendance/policy", async () => saveAttendancePolicy(await assertPerm("attendance.configure"), {
+    graceMinutes: integer(formData.get("graceMinutes")),
+    lateDeductionPerMinute: integer(formData.get("lateDeductionPerMinute")),
+    lateIntervalMinutes: Math.max(1, integer(formData.get("lateIntervalMinutes")) || 1),
+    lateCapEnabled: checked(formData.get("lateCapEnabled")),
+    lateDailyMax: integer(formData.get("lateDailyMax")),
+  }));
 }
 
 export async function correctionAction(formData: FormData) {
@@ -186,6 +220,7 @@ export async function clockAction(formData: FormData) {
     return clock(await assertPerm("attendance.self"), text(formData.get("direction")) as "in" | "out", {
       lat: Number(formData.get("lat")),
       lng: Number(formData.get("lng")),
+      accuracy: formData.get("accuracy") === "" || formData.get("accuracy") == null ? null : Number(formData.get("accuracy")),
       photo: formData.get("photo") as File,
     });
   });
@@ -261,7 +296,7 @@ export async function overtimeDecisionAction(formData: FormData) {
 }
 
 export async function overtimeReviewAction(formData: FormData) {
-  await act("/overtime/calculation", async () => reviewOvertimeCompensation(await assertPerm("overtime.review"), text(formData.get("id")), text(formData.get("note"))));
+  await act("/overtime/requests", async () => reviewOvertimeCompensation(await assertPerm("overtime.review"), text(formData.get("id")), text(formData.get("note"))));
 }
 
 export async function resubmitOvertimeAction(formData: FormData) {
@@ -288,14 +323,24 @@ export async function leaveTypeAction(formData: FormData) {
 }
 
 export async function overtimePolicyAction(formData: FormData) {
+  const method = text(formData.get("payMethod"));
   await act("/overtime/policy", async () => saveOvertimePolicy(await assertPerm("overtime.configure"), {
     allowBefore: checked(formData.get("allowBefore")),
     allowAfter: checked(formData.get("allowAfter")),
-    multiplier: decimal(formData.get("multiplier")),
-    hourlyDivisor: decimal(formData.get("hourlyDivisor")),
+    multiplier: decimal(formData.get("multiplier")) || 1.5,
+    hourlyDivisor: decimal(formData.get("hourlyDivisor")) || 173,
     maxHoursPerDay: decimal(formData.get("maxHoursPerDay")),
     roundingMinutes: integer(formData.get("roundingMinutes")) || 1,
     mealAllowance: integer(formData.get("mealAllowance")),
+    payMethod: method === "FIXED_HOURLY" || method === "DAY_RATE" ? method : "FORMULA",
+    fixedHourlyRate: integer(formData.get("fixedHourlyRate")),
+    weekdayRate: integer(formData.get("weekdayRate")),
+    weekendRate: integer(formData.get("weekendRate")),
+    nationalRate: integer(formData.get("nationalRate")),
+    jointRate: integer(formData.get("jointRate")),
+    companyRate: integer(formData.get("companyRate")),
+    submitLimitEnabled: checked(formData.get("submitLimitEnabled")),
+    submitLimitDays: integer(formData.get("submitLimitDays")),
   }));
 }
 
@@ -307,7 +352,17 @@ export async function periodAction(formData: FormData) {
 }
 
 export async function componentAction(formData: FormData) {
-  await act("/payroll/components", async () => saveComponent(await assertPerm("payroll.prepare"), { name: text(formData.get("name")), kind: text(formData.get("kind")), calc: text(formData.get("calc")), amount: integer(formData.get("amount")) }));
+  await act("/payroll/components", async () => saveComponent(await assertPerm("payroll.prepare"), {
+    id: text(formData.get("id")),
+    name: text(formData.get("name")),
+    kind: text(formData.get("kind")),
+    calc: text(formData.get("calc")),
+    amount: integer(formData.get("amount")),
+    scope: text(formData.get("scope")),
+    levelIds: formData.getAll("levelId").map((value) => text(value)),
+    effectiveFrom: text(formData.get("effectiveFrom")),
+    active: text(formData.get("active")) === "true",
+  }));
 }
 
 export async function processAction(formData: FormData) {
@@ -371,6 +426,11 @@ export async function languageAction(formData: FormData) {
   redirect(next);
 }
 
+function adjustmentKind(value: string): "EARNING" | "DEDUCTION" | "INCENTIVE" {
+  if (value === "DEDUCTION" || value === "INCENTIVE" || value === "EARNING") return value;
+  throw new Error("Choose earning, deduction, or incentive.");
+}
+
 export async function processingAdjustmentAction(formData: FormData) {
   const id = text(formData.get("periodId"));
   await act(`/payroll/processing?period=${id}`, async () => {
@@ -378,7 +438,7 @@ export async function processingAdjustmentAction(formData: FormData) {
       periodId: id,
       employeeId: text(formData.get("employeeId")),
       name: text(formData.get("name")),
-      kind: text(formData.get("kind")) as "EARNING" | "DEDUCTION",
+      kind: adjustmentKind(text(formData.get("kind"))),
       amount: integer(formData.get("amount")),
       reason: text(formData.get("reason")),
     });
@@ -392,7 +452,7 @@ export async function adjustmentAction(formData: FormData) {
     periodId: id,
     employeeId: text(formData.get("employeeId")),
     name: text(formData.get("name")),
-    kind: text(formData.get("kind")) as "EARNING" | "DEDUCTION",
+    kind: adjustmentKind(text(formData.get("kind"))),
     amount: integer(formData.get("amount")),
     reason: text(formData.get("reason")),
   }));
@@ -410,8 +470,27 @@ export async function extraAction(formData: FormData) {
   await act("/payroll/thr", async () => saveExtra(await assertPerm("payroll.prepare"), { employeeId: text(formData.get("employeeId")), year: integer(formData.get("year")), kind: text(formData.get("kind")), mode: text(formData.get("mode")), amount: integer(formData.get("amount")) }));
 }
 
+export async function taxShareDefaultAction(formData: FormData) {
+  await act("/tax/pph21?tab=share", async () => saveTaxShareDefault(await assertPerm("tax.configure"), {
+    companyPercent: integer(formData.get("companyPercent")),
+    effectiveFrom: text(formData.get("effectiveFrom")),
+    note: text(formData.get("note")),
+  }));
+}
+
+export async function taxShareEmployeeAction(formData: FormData) {
+  await act("/tax/pph21?tab=share", async () => saveEmployeeTaxShare(await assertPerm("tax.configure"), {
+    employeeId: text(formData.get("employeeId")),
+    mode: text(formData.get("mode")),
+    companyPercent: integer(formData.get("companyPercent")),
+    effectiveFrom: text(formData.get("effectiveFrom")),
+    note: text(formData.get("note")),
+  }));
+}
+
 export async function checkRegulatoryAction(formData: FormData) {
-  const path = text(formData.get("return")) === "platform" ? "/platform/rules" : "/tax/config";
+  const where = text(formData.get("return"));
+  const path = where === "platform" ? "/platform/rules" : "/tax/bpjs?view=changes";
   await act(path, async () => checkRegulatoryUpdate(await requireUser()));
 }
 
@@ -424,7 +503,15 @@ export async function decideRuleAction(formData: FormData) {
 }
 
 export async function statutoryAction(formData: FormData) {
-  await act("/tax/config", async () => saveStatutoryChoice(await assertPerm("tax.configure"), { jkkClass: integer(formData.get("jkkClass")), bpjsKesEnabled: checked(formData.get("bpjsKesEnabled")), includeOvertime: checked(formData.get("includeOvertime")) }));
+  const back = text(formData.get("return"));
+  const path = back === "/tax/bpjs" || back.startsWith("/tax/bpjs?") ? back : "/tax/bpjs?view=changes";
+  await act(path, async () => saveStatutoryChoice(await assertPerm("tax.configure"), {
+    jkkClass: integer(formData.get("jkkClass")),
+    bpjsKesEnabled: checked(formData.get("bpjsKesEnabled")),
+    includeOvertime: checked(formData.get("includeOvertime")),
+    effectiveFrom: text(formData.get("effectiveFrom")),
+    reason: text(formData.get("reason")),
+  }));
 }
 
 export async function platformRuleAction(formData: FormData) {
@@ -724,6 +811,23 @@ export async function loanInstallmentAction(formData: FormData) {
   await act("/payroll/loans", async () => postLoanInstallment(await assertPerm("payroll.prepare"), text(formData.get("loanId")), text(formData.get("periodId"))));
 }
 
+function officialGoal(formData: FormData, submit: boolean) {
+  return {
+    employeeId: text(formData.get("employeeId")),
+    team: false,
+    title: text(formData.get("title")),
+    metric: text(formData.get("metric")),
+    unit: text(formData.get("unit")),
+    target: decimal(formData.get("target")),
+    startDate: text(formData.get("startDate")),
+    endDate: text(formData.get("endDate")),
+    assessmentPeriod: text(formData.get("assessmentPeriod")),
+    weight: formData.get("weight") ? integer(formData.get("weight")) : undefined,
+    direction: text(formData.get("direction")),
+    submit,
+  };
+}
+
 export async function goalAction(formData: FormData) {
   const back = text(formData.get("return")) === "/goals" ? "/goals" : "/me/goals";
   await act(back, async () => createGoal(await assertPerm("employees.self"), {
@@ -735,17 +839,101 @@ export async function goalAction(formData: FormData) {
     target: decimal(formData.get("target")),
     startDate: text(formData.get("startDate")),
     endDate: text(formData.get("endDate")),
+    weight: formData.get("weight") ? integer(formData.get("weight")) : undefined,
+    direction: text(formData.get("direction")),
+    submit: false,
   }));
 }
 
-export async function goalProgressAction(formData: FormData) {
-  const back = text(formData.get("return")) === "/goals" ? "/goals" : "/me/goals";
+export async function goalDraftAction(formData: FormData) {
+  await act("/goals", async () => createGoal(await assertPerm("employees.self"), officialGoal(formData, false)));
+}
+
+export async function goalOfficialSubmitAction(formData: FormData) {
+  await act("/goals", async () => createGoal(await assertPerm("employees.self"), officialGoal(formData, true)));
+}
+
+async function saveProgress(formData: FormData, submit: boolean) {
+  const requested = text(formData.get("return"));
+  const back = requested === "/goals" || requested === "/me/goals?tab=assigned" ? requested : "/me/goals";
   const targetRaw = formData.get("target");
   await act(back, async () => updateGoal(await assertPerm("employees.self"), text(formData.get("id")), {
     current: decimal(formData.get("current")),
     target: typeof targetRaw === "string" && targetRaw.trim() !== "" ? decimal(targetRaw) : undefined,
-    status: text(formData.get("status")),
+    status: text(formData.get("status")) || "OPEN",
+    note: text(formData.get("note")),
+    submit,
   }));
+}
+
+export async function goalProgressAction(formData: FormData) {
+  await saveProgress(formData, false);
+}
+
+export async function goalProgressSubmitAction(formData: FormData) {
+  await saveProgress(formData, true);
+}
+
+export async function kpiSubmitAction(formData: FormData) {
+  await act("/goals", async () => submitKpi(await assertPerm("employees.self"), text(formData.get("id"))));
+}
+
+function revisedKpi(formData: FormData, submit: boolean) {
+  return {
+    title: text(formData.get("title")),
+    metric: text(formData.get("metric")),
+    unit: text(formData.get("unit")),
+    target: decimal(formData.get("target")),
+    startDate: text(formData.get("startDate")),
+    endDate: text(formData.get("endDate")),
+    assessmentPeriod: text(formData.get("assessmentPeriod")),
+    weight: integer(formData.get("weight")),
+    direction: text(formData.get("direction")),
+    submit,
+  };
+}
+
+export async function kpiReviseAction(formData: FormData) {
+  await act("/goals", async () => reviseAssignedKpi(await assertPerm("employees.self"), text(formData.get("id")), revisedKpi(formData, false)));
+}
+
+export async function kpiReviseSubmitAction(formData: FormData) {
+  await act("/goals", async () => reviseAssignedKpi(await assertPerm("employees.self"), text(formData.get("id")), revisedKpi(formData, true)));
+}
+
+export async function kpiDecisionAction(formData: FormData) {
+  const back = text(formData.get("return")) === "/goals" ? "/goals" : "/approvals/pending";
+  await act(back, async () => {
+    await decideKpi(await assertPerm("approvals.act"), text(formData.get("id")), chosen(formData, "decision") as "APPROVED" | "REJECTED" | "RETURNED", text(formData.get("note")));
+    return "KPI decision saved.";
+  });
+}
+
+export async function kpiEvalDecisionAction(formData: FormData) {
+  const back = text(formData.get("return")) === "/goals"
+    ? `/goals?period=${encodeURIComponent(text(formData.get("period")))}&kpi=${encodeURIComponent(text(formData.get("id")))}`
+    : "/approvals/pending";
+  await act(back, async () => {
+    await decideKpiEval(await assertPerm("approvals.act"), text(formData.get("id")), chosen(formData, "decision") as "APPROVED" | "REJECTED" | "RETURNED", text(formData.get("note")));
+    return "Evaluation decision saved.";
+  });
+}
+
+async function reviewAssigned(formData: FormData, decision: "ACCEPT" | "RETURNED") {
+  await act("/goals", async () => reviewKpi(await assertPerm("employees.self"), text(formData.get("id")), {
+    decision,
+    score: formData.get("score") ? integer(formData.get("score")) : undefined,
+    feedback: text(formData.get("feedback")),
+    note: text(formData.get("note")),
+  }));
+}
+
+export async function kpiReviewAction(formData: FormData) {
+  await reviewAssigned(formData, "ACCEPT");
+}
+
+export async function kpiReviewReturnAction(formData: FormData) {
+  await reviewAssigned(formData, "RETURNED");
 }
 
 export async function goalReviseAction(formData: FormData) {
@@ -784,7 +972,7 @@ function trainingInput(formData: FormData) {
 
 export async function trainingCreateAction(formData: FormData) {
   await act("/training/catalog", async () => {
-    const id = await createTraining(await assertPerm("training.manage"), { ...trainingInput(formData), employeeId: text(formData.get("employeeId")) });
+    const id = await createTraining(await assertPerm("training.manage"), { ...trainingInput(formData), employeeIds: formData.getAll("employeeId").map((value) => text(value)).filter(Boolean) });
     redirect(`/training/${id}?ok=${encodeURIComponent("Training saved.")}`);
   });
 }

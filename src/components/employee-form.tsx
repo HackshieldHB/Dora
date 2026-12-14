@@ -1,5 +1,6 @@
 import { Tx, TInput, TTextarea } from "@/components/locale";
 import { lookups } from "@/server/lookups";
+import { EffectiveDateChoice } from "@/components/effective-date";
 import { PlacementFields } from "@/components/placement-fields";
 
 export function EmployeeForm({ action, data, employee, showSalary = false }: { action: (formData: FormData) => Promise<void>; data: Awaited<ReturnType<typeof lookups>>; employee?: Record<string, string | number | boolean | null>; showSalary?: boolean }) {
@@ -43,7 +44,7 @@ export function EmployeeForm({ action, data, employee, showSalary = false }: { a
       <label className="field"><Tx text={"Account"} /><TInput name="bankAccount" defaultValue={value("bankAccount")} /></label>
       {showSalary ? <label className="field"><Tx text={"Basic salary"} /><TInput name="basicSalary" type="number" defaultValue={value("basicSalary")} /></label> : null}
       <label className="field" style={{ gridColumn: "1 / -1" }}><Tx text={"Address"} /><TTextarea name="address" defaultValue={value("address")} /></label>
-      <button className="btn" type="submit"><Tx text={employee ? "Save" : "Save draft"} /></button>
+      {employee?.id ? <EffectiveDateChoice /> : <button className="btn" type="submit"><Tx text={"Save draft"} /></button>}
     </form>
   );
 }

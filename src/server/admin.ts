@@ -82,7 +82,26 @@ export async function saveDepartment(ctx: Ctx, input: { id?: string; name: strin
   const companyId = requireCompany(ctx);
   if (!input.name) throw new Error("Department name is required.");
   if (input.maxOnLeave < 0) throw new Error("The leave limit cannot be negative.");
-  if (input.parentId && input.parentId === input.id) throw new Error("A department cannot be its own parent.");
+  const rows = await prisma.department.findMany({ where: { companyId }, select: { id: true, parentId: true } });
+  if (input.parentId) {
+    if (!rows.some((row) => row.id === input.parentId)) throw new Error("Department not found.");
+    if (input.parentId === input.id) throw new Error("A department cannot be its own parent.");
+    const children = new Map<string, string[]>();
+    for (const row of rows) {
+      if (!row.parentId) continue;
+      children.set(row.parentId, [...(children.get(row.parentId) || []), row.id]);
+    }
+    const blocked = new Set<string>();
+    const walk = (id: string) => {
+      for (const child of children.get(id) || []) {
+        if (blocked.has(child)) continue;
+        blocked.add(child);
+        walk(child);
+      }
+    };
+    if (input.id) walk(input.id);
+    if (blocked.has(input.parentId)) throw new Error("A department cannot use one of its own child departments as its parent.");
+  }
   if (!input.id) {
     await prisma.department.create({ data: { companyId, name: input.name, parentId: input.parentId || null, maxOnLeave: input.maxOnLeave } });
     await audit(ctx, "department.save", "Department", input.name, input.name);
@@ -105,18 +124,72 @@ export async function saveDepartment(ctx: Ctx, input: { id?: string; name: strin
     });
     await prisma.department.update({ where: { id: current.id }, data: { name: input.name, maxOnLeave: input.maxOnLeave } });
     await audit(ctx, "department.schedule", "Department", current.id, input.effectiveDate);
-    return;
+    return "Department changes saved.";
   }
   await prisma.department.update({ where: { id: current.id }, data: { name: input.name, parentId, maxOnLeave: input.maxOnLeave } });
   await audit(ctx, "department.save", "Department", current.id, input.name);
+  return "Department changes saved.";
 }
 
-export async function savePosition(ctx: Ctx, name: string) {
+export async function savePositionLevel(ctx: Ctx, input: { id?: string; name: string; rank: number; active: boolean }) {
   if (!hasPerm(ctx, "organization.manage")) throw new Error("You do not have permission to edit positions.");
   const companyId = requireCompany(ctx);
+  const name = input.name.trim();
+  if (!name) throw new Error("Job level name is required.");
+  if (!Number.isInteger(input.rank) || input.rank < 1) throw new Error("Job level rank must be a positive whole number.");
+  const rows = await prisma.positionLevel.findMany({ where: { companyId } });
+  const sameName = rows.find((row) => row.id !== input.id && row.name.toLowerCase() === name.toLowerCase());
+  if (sameName) throw new Error("That job level name is already used.");
+  const sameRank = rows.find((row) => row.id !== input.id && row.rank === input.rank);
+  if (sameRank) throw new Error("That job level rank is already used.");
+  if (input.id) {
+    const current = rows.find((row) => row.id === input.id);
+    if (!current) throw new Error("Job level not found.");
+    await prisma.positionLevel.update({ where: { id: current.id }, data: { name, rank: input.rank, active: input.active } });
+    await audit(ctx, "position.level", "PositionLevel", current.id, `${current.name} -> ${name}, rank ${current.rank} -> ${input.rank}, ${input.active ? "active" : "inactive"}`);
+    return "Job level saved.";
+  }
+  const created = await prisma.positionLevel.create({ data: { companyId, name, rank: input.rank, active: input.active } });
+  await audit(ctx, "position.level", "PositionLevel", created.id, `${name} rank ${input.rank}`);
+  return "Job level added.";
+}
+
+export async function deletePositionLevel(ctx: Ctx, id: string) {
+  if (!hasPerm(ctx, "organization.manage")) throw new Error("You do not have permission to edit positions.");
+  const companyId = requireCompany(ctx);
+  const level = await prisma.positionLevel.findFirst({ where: { id, companyId } });
+  if (!level) throw new Error("Job level not found.");
+  const used = await prisma.position.count({ where: { levelId: level.id } });
+  if (used > 0) throw new Error("This job level is already used and cannot be deleted.");
+  const components = await prisma.payrollComponent.findMany({ where: { companyId, scope: "LEVEL" }, select: { levelIds: true } });
+  if (components.some((row) => { try { return (JSON.parse(row.levelIds) as string[]).includes(level.id); } catch { return false; } })) {
+    throw new Error("This job level is already used and cannot be deleted.");
+  }
+  await prisma.positionLevel.delete({ where: { id: level.id } });
+  await audit(ctx, "position.level.delete", "PositionLevel", level.id, level.name);
+  return "Job level removed.";
+}
+
+export async function savePosition(ctx: Ctx, input: { id?: string; name: string; levelId: string }) {
+  if (!hasPerm(ctx, "organization.manage")) throw new Error("You do not have permission to edit positions.");
+  const companyId = requireCompany(ctx);
+  const name = input.name.trim();
   if (!name) throw new Error("Position name is required.");
-  await prisma.position.create({ data: { companyId, name } });
-  await audit(ctx, "position.save", "Position", name, name);
+  if (!input.levelId) throw new Error("Choose a job level.");
+  const level = await prisma.positionLevel.findFirst({ where: { id: input.levelId, companyId } });
+  if (!level) throw new Error("Job level not found.");
+  if (input.id) {
+    const current = await prisma.position.findFirst({ where: { id: input.id, companyId } });
+    if (!current) throw new Error("Position not found.");
+    if (!level.active && current.levelId !== level.id) throw new Error("An inactive job level cannot be used for a new mapping.");
+    await prisma.position.update({ where: { id: current.id }, data: { name, levelId: level.id } });
+    await audit(ctx, "position.save", "Position", current.id, `${current.name} -> ${name}, level ${current.levelId || "none"} -> ${level.name}`);
+    return "Position saved.";
+  }
+  if (!level.active) throw new Error("An inactive job level cannot be used for a new mapping.");
+  const created = await prisma.position.create({ data: { companyId, name, levelId: level.id } });
+  await audit(ctx, "position.save", "Position", created.id, `${name} level ${level.name}`);
+  return "Position added.";
 }
 
 export async function saveShift(ctx: Ctx, input: { id?: string; name: string; startTime: string; endTime: string; description: string }) {
@@ -231,24 +304,30 @@ export async function saveHoliday(ctx: Ctx, date: string, name: string) {
   await audit(ctx, "holiday.save", "Holiday", date, name);
 }
 
-export async function saveAttendancePolicy(ctx: Ctx, graceMinutes: number, lateDeductionPerMinute: number) {
+export async function saveAttendancePolicy(ctx: Ctx, input: { graceMinutes: number; lateDeductionPerMinute: number; lateIntervalMinutes: number; lateCapEnabled: boolean; lateDailyMax: number }) {
   if (!hasPerm(ctx, "attendance.configure")) throw new Error("You do not have permission to edit attendance policy.");
+  if (input.lateIntervalMinutes < 1) throw new Error("The penalty interval must be at least 1 minute.");
+  if (input.lateDeductionPerMinute < 0 || input.lateDailyMax < 0) throw new Error("The penalty amount cannot be negative.");
   const companyId = requireCompany(ctx);
   await prisma.attendancePolicy.upsert({
     where: { companyId },
-    update: { graceMinutes, lateDeductionPerMinute },
-    create: { companyId, graceMinutes, lateDeductionPerMinute },
+    update: input,
+    create: { companyId, ...input },
   });
-  await audit(ctx, "attendance.policy", "AttendancePolicy", companyId, `${graceMinutes} grace`);
+  await audit(ctx, "attendance.policy", "AttendancePolicy", companyId, `${input.graceMinutes} grace`);
 }
 
-export async function saveOvertimePolicy(ctx: Ctx, input: { allowBefore: boolean; allowAfter: boolean; multiplier: number; hourlyDivisor: number; maxHoursPerDay: number; roundingMinutes: number; mealAllowance: number }) {
-  if (input.mealAllowance < 0) throw new Error("The meal allowance cannot be negative.");
+export async function saveOvertimePolicy(ctx: Ctx, input: { allowBefore: boolean; allowAfter: boolean; multiplier: number; hourlyDivisor: number; maxHoursPerDay: number; roundingMinutes: number; mealAllowance: number; payMethod: string; fixedHourlyRate: number; weekdayRate: number; weekendRate: number; nationalRate: number; jointRate: number; companyRate: number; submitLimitEnabled: boolean; submitLimitDays: number }) {
+  if (input.mealAllowance < 0 || input.fixedHourlyRate < 0 || input.weekdayRate < 0 || input.weekendRate < 0 || input.nationalRate < 0 || input.jointRate < 0 || input.companyRate < 0) throw new Error("The overtime rate cannot be negative.");
   if (!hasPerm(ctx, "overtime.configure")) throw new Error("You do not have permission to edit overtime policy.");
+  if (input.submitLimitEnabled && input.submitLimitDays < 0) throw new Error("The overtime submission limit cannot be negative.");
   const companyId = requireCompany(ctx);
   if (input.hourlyDivisor <= 0) throw new Error("The hourly divisor must be greater than zero.");
-  await prisma.overtimePolicy.upsert({ where: { companyId }, update: input, create: { companyId, ...input } });
-  await audit(ctx, "overtime.policy", "OvertimePolicy", companyId, String(input.multiplier));
+  const payMethod = input.payMethod === "FIXED_HOURLY" || input.payMethod === "DAY_RATE" ? input.payMethod : "FORMULA";
+  if (payMethod === "FIXED_HOURLY" && input.fixedHourlyRate <= 0) throw new Error("Enter the hourly overtime amount.");
+  const stored = { ...input, payMethod };
+  await prisma.overtimePolicy.upsert({ where: { companyId }, update: stored, create: { companyId, ...stored } });
+  await audit(ctx, "overtime.policy", "OvertimePolicy", companyId, payMethod);
 }
 
 export async function saveLeaveType(ctx: Ctx, input: {
@@ -322,11 +401,31 @@ export async function saveLeaveType(ctx: Ctx, input: {
   return "Leave type added.";
 }
 
-export async function saveComponent(ctx: Ctx, input: { name: string; kind: string; calc: string; amount: number }) {
+export async function saveComponent(ctx: Ctx, input: { id?: string; name: string; kind: string; calc: string; amount: number; scope: string; levelIds: string[]; effectiveFrom: string; active: boolean }) {
   if (!hasPerm(ctx, "payroll.prepare")) throw new Error("Prepare Payroll permission is required.");
   const companyId = requireCompany(ctx);
-  await prisma.payrollComponent.create({ data: { companyId, name: input.name, kind: input.kind, calc: input.calc, amount: input.amount } });
-  await audit(ctx, "payroll.component", "PayrollComponent", input.name, input.name);
+  const name = input.name.trim();
+  if (!name) throw new Error("Component name is required.");
+  const kind = input.kind === "DEDUCTION" ? "DEDUCTION" : "EARNING";
+  const calc = input.calc === "PERCENT_BASIC" ? "PERCENT_BASIC" : "FIXED";
+  const scope = input.scope === "LEVEL" ? "LEVEL" : "ALL";
+  const levels = scope === "LEVEL" ? [...new Set(input.levelIds.filter(Boolean))] : [];
+  if (scope === "LEVEL" && levels.length === 0) throw new Error("Choose at least one job level.");
+  if (scope === "LEVEL") {
+    const found = await prisma.positionLevel.findMany({ where: { companyId, id: { in: levels }, active: true } });
+    if (found.length !== levels.length) throw new Error("Choose an active job level.");
+  }
+  const data = { name, kind, calc, amount: input.amount, scope, levelIds: JSON.stringify(levels), effectiveFrom: input.effectiveFrom, active: input.active };
+  if (input.id) {
+    const current = await prisma.payrollComponent.findFirst({ where: { id: input.id, companyId } });
+    if (!current) throw new Error("Component not found.");
+    await prisma.payrollComponent.update({ where: { id: current.id }, data });
+    await audit(ctx, "payroll.component", "PayrollComponent", current.id, `${current.name} -> ${name}; ${current.scope} -> ${scope}; ${current.amount} -> ${input.amount}; ${input.active ? "active" : "inactive"}`);
+    return "Salary component saved.";
+  }
+  const created = await prisma.payrollComponent.create({ data: { companyId, ...data } });
+  await audit(ctx, "payroll.component", "PayrollComponent", created.id, `${name} ${scope}`);
+  return "Salary component added.";
 }
 
 export async function savePeriod(ctx: Ctx, input: { name: string; kind: string; startDate: string; endDate: string; cutoffDate: string; payDate: string }) {
@@ -349,18 +448,33 @@ export async function saveExtra(ctx: Ctx, input: { employeeId: string; year: num
   await audit(ctx, "payroll.extra", "ExtraPay", input.employeeId, input.kind);
 }
 
-export async function saveStatutoryChoice(ctx: Ctx, input: { jkkClass: number; bpjsKesEnabled: boolean; includeOvertime: boolean }) {
+export async function saveStatutoryChoice(ctx: Ctx, input: { jkkClass: number; bpjsKesEnabled: boolean; includeOvertime: boolean; effectiveFrom: string; reason: string }) {
   if (!hasPerm(ctx, "tax.configure")) throw new Error("You can change only the allowed company statutory parameters.");
   const companyId = requireCompany(ctx);
   if (input.jkkClass < 1 || input.jkkClass > 5) throw new Error("JKK class must be from 1 to 5.");
+  const current = await prisma.companyStatutorySetting.findUnique({ where: { companyId } });
+  const before = { jkkClass: current?.jkkClass ?? 1, bpjsKesEnabled: current?.bpjsKesEnabled ?? true, includeOvertime: current?.includeOvertime ?? false };
+  const classChanged = input.jkkClass !== before.jkkClass;
+  const effectiveFrom = input.effectiveFrom.trim();
+  const reason = input.reason.replaceAll("|", "/").trim();
+  if (classChanged) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(effectiveFrom)) throw new Error("Effective from is not a valid date.");
+    if (!reason) throw new Error("A risk class change needs a reason.");
+  }
   const rule = await prisma.statutoryRule.findFirst({ where: { active: true } });
   if (!rule) throw new Error("No active platform rule.");
   await prisma.companyStatutorySetting.upsert({
     where: { companyId },
-    update: input,
-    create: { companyId, ruleId: rule.id, ...input },
+    update: { jkkClass: input.jkkClass, bpjsKesEnabled: input.bpjsKesEnabled, includeOvertime: input.includeOvertime },
+    create: { companyId, ruleId: rule.id, jkkClass: input.jkkClass, bpjsKesEnabled: input.bpjsKesEnabled, includeOvertime: input.includeOvertime },
   });
-  await audit(ctx, "tax.parameters", "CompanyStatutorySetting", companyId, `JKK ${input.jkkClass}`);
+  const notes: string[] = [];
+  const dated = effectiveFrom || "—";
+  const noted = reason || "—";
+  if (classChanged) notes.push(`company-parameter | JKK class | ${before.jkkClass} | ${input.jkkClass} | ${dated} | ${noted}`);
+  if (input.bpjsKesEnabled !== before.bpjsKesEnabled) notes.push(`company-parameter | BPJS Kesehatan participation | ${before.bpjsKesEnabled ? "On" : "Off"} | ${input.bpjsKesEnabled ? "On" : "Off"} | ${dated} | ${noted}`);
+  if (input.includeOvertime !== before.includeOvertime) notes.push(`company-parameter | Reviewed overtime in the wage base | ${before.includeOvertime ? "On" : "Off"} | ${input.includeOvertime ? "On" : "Off"} | ${dated} | ${noted}`);
+  for (const detail of notes) await audit(ctx, "tax.parameters", "CompanyStatutorySetting", companyId, detail);
 }
 
 const DATA_SCOPES = new Set(["SELF", "DIRECT_REPORTS", "DEPARTMENT", "BRANCH", "COMPANY"]);

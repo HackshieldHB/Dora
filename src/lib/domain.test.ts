@@ -5,10 +5,28 @@ import {
   calendarDays,
   calculatePay,
   canApprovePayroll,
+  allocateValidatedMinutes,
+  compensationAmount,
+  fullPayrollColumn,
   compensationIdr,
+  effectiveCompanyPercent,
+  overtimeDayKind,
+  overtimeMinuteSplit,
+  ratedOvertimeAmount,
+  splitTaxShare,
+  positionIdAsOf,
+  componentApplies,
+  lateDeductionAmount,
+  locationCheck,
+  overtimeWithinSubmitWindow,
   countLeaveDays,
   employmentFactor,
+  kpiAchievement,
+  overallKpi,
+  weightedKpiScore,
   lateMinutes,
+  loanSchedule,
+  payrollMonth,
   leaveCancelMode,
   addMonths,
   daysUntilMonthDay,
@@ -19,10 +37,14 @@ import {
   travelDateError,
   travelDayError,
   normalizeNpwp,
+  cappedLeaveAllowance,
+  cappedLeaveRemaining,
   leaveRemaining,
   withinComingDays,
   loanInstallment,
   serviceMonths,
+  quotaLeaveEligible,
+  leaveBalanceKind,
   clockOutIsEarly,
   halfDayTimeError,
   planEmployeeImport,
@@ -115,6 +137,13 @@ describe("leave and attendance", () => {
     expect(policyEntitled({ mode: "ACCRUAL", quotaDays: 12, quotaPeriod: "YEARLY", accrualRate: 1, asOf: "2026-11-04" })).toBe(11);
     expect(policyEntitled({ mode: "UPFRONT", quotaDays: 12, quotaPeriod: "YEARLY", accrualRate: 0, asOf: "2026-11-04" })).toBe(12);
     expect(policyEntitled({ mode: "NONE", quotaDays: 0, quotaPeriod: "YEARLY", accrualRate: 0, asOf: "2026-11-04" })).toBe(Number.POSITIVE_INFINITY);
+    expect(cappedLeaveAllowance({ balanceMode: "NONE", quotaDays: 2, maxCalendarDays: 0 })).toEqual({ entitled: 2, calendar: false });
+    expect(cappedLeaveAllowance({ balanceMode: "NONE", quotaDays: 0, maxCalendarDays: 92 })).toEqual({ entitled: 92, calendar: true });
+    expect(cappedLeaveAllowance({ balanceMode: "NONE", quotaDays: 0, maxCalendarDays: 0 })).toBeNull();
+    expect(cappedLeaveAllowance({ balanceMode: "UPFRONT", quotaDays: 12, maxCalendarDays: 0 })).toBeNull();
+    expect(cappedLeaveRemaining(92, 40)).toBe(52);
+    expect(cappedLeaveRemaining(2, 0)).toBe(2);
+    expect(cappedLeaveRemaining(2, 3)).toBe(0);
     expect(shiftCrossesMidnight("22:00", "06:00")).toBe(true);
     expect(shiftCrossesMidnight("08:00", "17:00")).toBe(false);
     expect(shiftLengthLabel("08:00", "17:00")).toBe("9 hours");
@@ -166,6 +195,33 @@ describe("leave and attendance", () => {
     expect(validOvertimeMinutes({ ...base, clockIn: "08:00", clockOut: "" }).status).toBe("NEEDS_CHECK");
     expect(validOvertimeMinutes({ ...base, clockIn: "08:00", clockOut: "17:30" }).status).toBe("NEEDS_CHECK");
     expect(compensationIdr(120, 10_000_000, 173, 1.5)).toBe(Math.round(2 * (10_000_000 / 173) * 1.5));
+    expect(compensationAmount({ validMinutes: 120, basicSalary: 1, hourlyDivisor: 1, multiplier: 1, fixedHourlyRate: 30_000 })).toBe(60_000);
+    expect(compensationAmount({ validMinutes: 120, basicSalary: 10_000_000, hourlyDivisor: 173, multiplier: 1.5, payMethod: "FORMULA", fixedHourlyRate: 0 })).toBe(compensationIdr(120, 10_000_000, 173, 1.5));
+    expect(compensationAmount({ validMinutes: 120, basicSalary: 10_000_000, hourlyDivisor: 173, multiplier: 1.5, payMethod: "FORMULA", fixedHourlyRate: 30_000 })).toBe(compensationIdr(120, 10_000_000, 173, 1.5));
+    expect(compensationAmount({ validMinutes: 120, basicSalary: 10_000_000, hourlyDivisor: 173, multiplier: 1.5, payMethod: "FIXED_HOURLY", fixedHourlyRate: 1 })).toBe(compensationIdr(120, 10_000_000, 173, 1.5));
+    expect(overtimeDayKind({ national: true, jointApplied: true, companyHoliday: true, scheduledWork: false })).toBe("NATIONAL");
+    expect(overtimeDayKind({ national: false, jointApplied: true, companyHoliday: true, scheduledWork: false })).toBe("JOINT");
+    expect(overtimeDayKind({ national: false, jointApplied: false, companyHoliday: true, scheduledWork: true })).toBe("COMPANY");
+    expect(overtimeDayKind({ national: false, jointApplied: false, companyHoliday: false, scheduledWork: false })).toBe("WEEKEND");
+    expect(overtimeDayKind({ national: false, jointApplied: false, companyHoliday: false, scheduledWork: true })).toBe("WEEKDAY");
+    expect(overtimeMinuteSplit({ requestStart: "22:00", requestEnd: "02:00", shiftStart: "08:00", shiftEnd: "17:00", clockIn: "08:00", clockOut: "02:00", allowBefore: false, allowAfter: true })).toEqual({ first: 120, second: 120 });
+    expect(allocateValidatedMinutes(180, 120, 120)).toEqual({ first: 90, second: 90 });
+    expect(ratedOvertimeAmount([{ minutes: 180, rate: 30_000 }], compensationIdr(180, 1_000_000, 173, 1.5))).toBe(90_000);
+    expect(ratedOvertimeAmount([{ minutes: 180, rate: 1 }], compensationIdr(180, 10_000_000, 173, 1.5))).toBe(compensationIdr(180, 10_000_000, 173, 1.5));
+  });
+
+  it("caps a full late interval per day and limits overtime submission by calendar days", () => {
+    expect(lateDeductionAmount(30, 10_000, 60, true, 30_000)).toBe(0);
+    expect(lateDeductionAmount(60, 10_000, 60, true, 30_000)).toBe(10_000);
+    expect(lateDeductionAmount(240, 10_000, 60, true, 30_000)).toBe(30_000);
+    expect(lateDeductionAmount(240, 10_000, 60, false, 30_000)).toBe(40_000);
+    expect(lateDeductionAmount(90, 1_000, 1, false, 0)).toBe(90_000);
+    expect(overtimeWithinSubmitWindow("2026-11-10", "2026-11-13", true, 3)).toBe(true);
+    expect(overtimeWithinSubmitWindow("2026-11-10", "2026-11-14", true, 3)).toBe(false);
+    expect(overtimeWithinSubmitWindow("2026-11-10", "2026-11-14", false, 3)).toBe(true);
+    expect(locationCheck({ lat: 1, lng: 1, accuracy: 12, distanceMeters: 10, radiusMeters: 50 })).toBe("CLEAR");
+    expect(locationCheck({ lat: 1, lng: 1, accuracy: 0, distanceMeters: 10, radiusMeters: 50 })).toBe("SUSPECTED");
+    expect(locationCheck({ lat: 1, lng: 1, accuracy: null, distanceMeters: null, radiusMeters: 0 })).toBe("UNVERIFIED");
   });
 });
 
@@ -192,10 +248,82 @@ describe("payroll calculation", () => {
     });
     expect(result.bpjsEmployee).toBe(400_000);
     expect(result.bpjsEmployer).toBe(1_024_000);
-    expect(result.pph21).toBe(265_000);
+    expect(result.pph21).toBe(200_000);
     expect(result.gross).toBe(10_000_000);
-    expect(result.deduction).toBe(665_000);
-    expect(result.net).toBe(9_335_000);
+    expect(result.deduction).toBe(600_000);
+    expect(result.net).toBe(9_400_000);
+    expect(result.warnings.some((line) => line.includes("monthly TER A"))).toBe(true);
+    expect(result.lines.some((line) => line.name === "JKM (employer)" && line.kind === "INFO")).toBe(true);
+    expect(result.lines.some((line) => line.name.startsWith("JKP"))).toBe(false);
+    const withIncentive = calculatePay({
+      ...{
+        kind: "REGULAR" as const,
+        basicSalary: 10_000_000,
+        factor: 1,
+        components: [],
+        overtimeIdr: 0,
+        unpaidLeaveDays: 0,
+        workdaysInPeriod: 22,
+        lateMinutes: 0,
+        lateDeductionPerMinute: 0,
+        adjustments: [{ name: "Insentif", kind: "INCENTIVE" as const, amount: 200_000 }],
+        thrAmount: 0,
+        bonusAmount: 0,
+        ptkp: "TK/0",
+        rule: SAMPLE_RULE,
+        jkkClass: 1,
+        bpjsKesEnabled: true,
+        includeOvertime: false,
+      },
+    });
+    expect(withIncentive.lines.filter((line) => line.kind === "INCENTIVE")).toEqual([{ name: "Insentif", kind: "INCENTIVE", amount: 200_000 }]);
+    expect(withIncentive.gross).toBe(10_200_000);
+    expect(withIncentive.bpjsEmployee).toBe(result.bpjsEmployee);
+    expect(withIncentive.net).toBe(withIncentive.gross - withIncentive.deduction);
+    expect(fullPayrollColumn({ name: "Insentif Client", kind: "INCENTIVE" })).toBe("A21");
+    expect(fullPayrollColumn({ name: "Tunjangan Jabatan", kind: "EARNING" })).toBe("A21");
+    expect(fullPayrollColumn({ name: "Insentif", kind: "EARNING" })).toBe("TUL");
+  });
+
+  it("splits a calculated PPh 21 without changing the tax or take-home when the company share is zero", () => {
+    expect(splitTaxShare(500_000, 75)).toEqual({ company: 375_000, employee: 125_000, percent: 75 });
+    expect(splitTaxShare(101, 50).company + splitTaxShare(101, 50).employee).toBe(101);
+    const shared = calculatePay({
+      kind: "REGULAR",
+      basicSalary: 10_000_000,
+      factor: 1,
+      components: [],
+      overtimeIdr: 0,
+      unpaidLeaveDays: 0,
+      workdaysInPeriod: 22,
+      lateMinutes: 0,
+      lateDeductionPerMinute: 0,
+      adjustments: [],
+      thrAmount: 0,
+      bonusAmount: 0,
+      ptkp: "TK/0",
+      rule: SAMPLE_RULE,
+      jkkClass: 1,
+      bpjsKesEnabled: true,
+      includeOvertime: false,
+      companyTaxPercent: 100,
+    });
+    expect(shared.pph21).toBe(200_000);
+    expect(shared.pphEmployee).toBe(0);
+    expect(shared.pphCompany).toBe(200_000);
+    expect(shared.deduction).toBe(400_000);
+    expect(shared.net).toBe(9_600_000);
+    expect(shared.lines.some((line) => line.name === "PPh 21")).toBe(false);
+    expect(shared.lines.some((line) => line.name === "PPh 21 borne by company" && line.kind === "INFO" && line.amount === 200_000)).toBe(true);
+    expect(effectiveCompanyPercent({ asOf: "2026-12-15", companyPercent: 30, companyFrom: "2026-12-01", employee: { mode: "SHARED", companyPercent: 75, effectiveFrom: "2026-12-01" } })).toBe(75);
+    expect(effectiveCompanyPercent({ asOf: "2026-11-15", companyPercent: 30, companyFrom: "2026-01-01", employee: { mode: "SHARED", companyPercent: 75, effectiveFrom: "2026-12-01" } })).toBe(30);
+    expect(effectiveCompanyPercent({ asOf: "2026-12-15", companyPercent: 30, companyFrom: "2026-12-01", employee: { mode: "DEFAULT", companyPercent: 75, effectiveFrom: "2026-12-01" } })).toBe(30);
+    expect(positionIdAsOf("manager", [{ effectiveDate: "2026-12-01", beforeJson: JSON.stringify({ positionId: "staff" }) }], "2026-11-01")).toBe("staff");
+    expect(positionIdAsOf("manager", [{ effectiveDate: "2026-12-01", beforeJson: JSON.stringify({ positionId: "staff" }) }], "2026-12-01")).toBe("manager");
+    expect(componentApplies({ active: true, scope: "LEVEL", effectiveFrom: "2026-12-01", levelIds: ["manager"], periodEnd: "2026-12-31", employeeLevelId: "manager" })).toBe(true);
+    expect(componentApplies({ active: true, scope: "LEVEL", effectiveFrom: "2026-12-01", levelIds: ["manager"], periodEnd: "2026-11-30", employeeLevelId: "manager" })).toBe(false);
+    expect(componentApplies({ active: true, scope: "LEVEL", effectiveFrom: "2026-12-01", levelIds: ["manager"], periodEnd: "2026-12-31", employeeLevelId: null })).toBe(false);
+    expect(componentApplies({ active: true, scope: "ALL", effectiveFrom: "", levelIds: [], periodEnd: "2026-11-30", employeeLevelId: null })).toBe(true);
   });
 
   it("prorates only when the company setting is on, and excludes people outside the period", () => {
@@ -240,7 +368,37 @@ describe("Indonesian leave and loans", () => {
     expect(calendarDays("2026-03-01", "2026-05-31")).toBe(92);
     expect(serviceMonths("2025-06-02", "2026-06-01")).toBe(11);
     expect(serviceMonths("2025-06-02", "2026-06-02")).toBe(12);
+    expect(quotaLeaveEligible("2025-06-02", 12, "2026-06-01")).toBe(false);
+    expect(quotaLeaveEligible("2025-06-02", 12, "2026-06-02")).toBe(true);
+    expect(quotaLeaveEligible("", 0, "2026-06-02")).toBe(true);
+    expect(quotaLeaveEligible("", 12, "2026-06-02")).toBe(false);
+    const kinds = Object.fromEntries(LEAVE_CATALOG.map((item) => [item.name, leaveBalanceKind(item)]));
+    expect(kinds["Annual leave"]).toBe("periodic");
+    expect(kinds["Cuti haid"]).toBe("periodic");
+    expect(kinds["Cuti menikah"]).toBe("event");
+    expect(kinds["Cuti ibadah haji"]).toBe("event");
+    expect(kinds["Cuti melahirkan"]).toBe("event");
+    expect(kinds["Sick leave"]).toBe("open");
+    expect(kinds["Permission"]).toBe("open");
     expect(loanInstallment(1_000_000, 3)).toBe(333_334);
+    expect(payrollMonth({ name: "Payroll 2026-12", startDate: "2026-11-26", endDate: "2026-12-25" })).toBe("2026-12");
+    expect(loanSchedule(5_000_000, 2, "2026-12")).toEqual([{ month: "2026-12", amount: 2_500_000 }, { month: "2027-01", amount: 2_500_000 }]);
+    expect(loanSchedule(1_000_000, 3, "2026-01").reduce((sum, row) => sum + row.amount, 0)).toBe(1_000_000);
+    expect(kpiAchievement("HIGHER", 20, 10)).toBe(50);
+    expect(weightedKpiScore(80, 50)).toBe(40);
+    expect(overallKpi([
+      { approvalStatus: "APPROVED", status: "OPEN", evalStatus: "IN_PROGRESS", weight: 50, direction: "HIGHER", target: 20, current: 10, score: 0 },
+      { approvalStatus: "APPROVED", status: "OPEN", evalStatus: "FINALIZED", weight: 30, direction: "HIGHER", target: 5, current: 5, score: 100 },
+      { approvalStatus: "APPROVED", status: "OPEN", evalStatus: "FINALIZED", weight: 20, direction: "HIGHER", target: 10, current: 10, score: 100 },
+    ])).toMatchObject({ weight: 100, total: 75, final: false, invalid: false, status: "ON_PROGRESS" });
+    expect(overallKpi([
+      { approvalStatus: "APPROVED", status: "OPEN", evalStatus: "FINALIZED", weight: 100, direction: "HIGHER", target: 5, current: 4, score: 80 },
+    ])).toMatchObject({ total: 80, final: true, status: "DONE" });
+    expect(overallKpi([
+      { approvalStatus: "APPROVED", status: "OPEN", evalStatus: "FINALIZED", weight: 100, direction: "HIGHER", target: 5, current: 5, score: 100 },
+      { approvalStatus: "APPROVED", status: "OPEN", evalStatus: "FINALIZED", weight: 50, direction: "HIGHER", target: 5, current: 5, score: 100 },
+    ]).invalid).toBe(true);
+    expect(kpiAchievement("MILESTONE", 12, 12)).toBe(100);
     expect(addMonths("2026-08-07", 3)).toBe("2026-11-07");
     expect(addMonths("2026-01-31", 1)).toBe("2026-02-28");
     expect(withinComingDays("2026-11-07", "2026-10-08", 30)).toBe(true);

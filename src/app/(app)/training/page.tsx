@@ -10,14 +10,15 @@ export default async function TrainingOverviewPage({ searchParams }: { searchPar
   if (!hasPerm(ctx, "training.view") && !hasPerm(ctx, "training.manage")) redirect("/forbidden?need=training.view");
   const params = await searchParams;
   const data = await trainingOverview(ctx);
-  const tab = params.tab === "ONGOING" || params.tab === "COMPLETED" ? params.tab : "UPCOMING";
-  const rows = data.rows.filter((row) => trainingPhase(row) === tab);
+  const tab = params.tab === "UPCOMING" || params.tab === "ONGOING" || params.tab === "COMPLETED" ? params.tab : "ALL";
+  const rows = tab === "ALL" ? data.rows : data.rows.filter((row) => trainingPhase(row) === tab);
+  const phaseLabel = (phase: string) => phase === "COMPLETED" ? "Completed training" : undefined;
   const cards = [
     ["Training programs", data.total],
     ["Active training", data.active],
     ["Participants", data.participants],
     ["Completed training", data.done],
-    ["Average evaluation", data.average || "—"],
+    ["Average evaluation", data.average ?? "—"],
   ] as const;
   return (
     <div>
@@ -27,9 +28,17 @@ export default async function TrainingOverviewPage({ searchParams }: { searchPar
       </PageTitle>
       <Banner ok={params.ok} error={params.error} />
       <div className="kpi-grid">
-        {cards.map(([label, value]) => <div className="card kpi" key={label}><p className="kpi-label"><Tx text={label} /></p><strong>{value}</strong></div>)}
+        {cards.map(([label, value]) => (
+          <div className="card kpi tone-teal" key={label}>
+            <div>
+              <p className="kpi-label"><Tx text={label} /></p>
+              <div className="kpi-value">{value}</div>
+            </div>
+          </div>
+        ))}
       </div>
       <div className="tabs">
+        <Link className={tab === "ALL" ? "active" : ""} href="?tab=ALL"><Tx text={"All training"} /></Link>
         <Link className={tab === "UPCOMING" ? "active" : ""} href="?tab=UPCOMING"><Tx text={"Upcoming"} /></Link>
         <Link className={tab === "ONGOING" ? "active" : ""} href="?tab=ONGOING"><Tx text={"In progress"} /></Link>
         <Link className={tab === "COMPLETED" ? "active" : ""} href="?tab=COMPLETED"><Tx text={"Completed training"} /></Link>
@@ -45,7 +54,7 @@ export default async function TrainingOverviewPage({ searchParams }: { searchPar
                 <td><Status value={row.method} /></td>
                 <td>{row.capacity}</td>
                 <td>{row.participants.filter((person) => person.status !== "CANCELLED").length}</td>
-                <td><Status value={trainingPhase(row)} /></td>
+                <td><Status value={trainingPhase(row)} label={phaseLabel(trainingPhase(row))} /></td>
                 <td><Link href={`/training/${row.id}`}><Tx text={"View detail"} /></Link></td>
               </tr>
             ))}

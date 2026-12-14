@@ -1,5 +1,7 @@
 /** Pure DORA rules. Persistence and permissions live outside this file. */
 
+import { withholdPph21 } from "@/lib/tax-method";
+
 export type PasswordPolicy = {
   minLength: number;
   requireUpper: boolean;
@@ -230,9 +232,112 @@ export function serviceMonths(joinDate: string, asOf: string): number {
   return Math.max(0, months);
 }
 
+export function quotaLeaveEligible(joinDate: string, minServiceMonths: number, asOf: string): boolean {
+  if (minServiceMonths <= 0) return true;
+  return serviceMonths(joinDate, asOf) >= minServiceMonths;
+}
+
+export function leaveBalanceKind(type: { balanceMode: string; quotaPeriod: string; minServiceMonths: number; carryForwardDays: number; quotaDays: number; maxCalendarDays: number }): "periodic" | "event" | "open" {
+  if (type.balanceMode !== "NONE") {
+    if (type.quotaPeriod === "MONTHLY" || type.minServiceMonths > 0 || type.carryForwardDays > 0) return "periodic";
+    return "event";
+  }
+  if (type.maxCalendarDays > 0 || type.quotaDays > 0) return "event";
+  return "open";
+}
+
 export function loanInstallment(amount: number, tenor: number): number {
   if (amount <= 0 || tenor < 1) return 0;
   return Math.ceil(amount / tenor);
+}
+
+export function shiftMonth(month: string, count: number): string {
+  const year = Number(month.slice(0, 4));
+  const index = Number(month.slice(5, 7)) - 1 + count;
+  const date = new Date(Date.UTC(year, index, 1));
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+export function payrollMonth(period: { name: string; startDate: string; endDate: string }): string {
+  const named = period.name.match(/(20\d{2})-(0[1-9]|1[0-2])/);
+  if (named) return `${named[1]}-${named[2]}`;
+  if (/^\d{4}-\d{2}/.test(period.endDate)) return period.endDate.slice(0, 7);
+  return period.startDate.slice(0, 7);
+}
+
+export function loanSchedule(amount: number, tenor: number, startMonth: string): { month: string; amount: number }[] {
+  if (!/^\d{4}-\d{2}$/.test(startMonth) || tenor < 1 || amount <= 0) return [];
+  const regular = loanInstallment(amount, tenor);
+  const rows: { month: string; amount: number }[] = [];
+  let left = amount;
+  for (let index = 0; index < tenor && left > 0; index += 1) {
+    const value = index === tenor - 1 ? left : Math.min(regular, left);
+    rows.push({ month: shiftMonth(startMonth, index), amount: value });
+    left -= value;
+  }
+  return rows;
+}
+
+export function paidLoanMonths(schedule: { month: string }[], installments: { month: string; settled: boolean }[]): Set<string> {
+  const taken = new Set(installments.filter((row) => row.settled && row.month).map((row) => row.month));
+  let legacy = installments.filter((row) => row.settled && !row.month).length;
+  for (const slot of schedule) {
+    if (legacy <= 0) break;
+    if (!taken.has(slot.month)) {
+      taken.add(slot.month);
+      legacy -= 1;
+    }
+  }
+  return taken;
+}
+
+export function kpiAchievement(direction: string, target: number, actual: number): number {
+  if (target <= 0 || actual < 0) return 0;
+  if (direction === "LOWER") return actual === 0 ? 100 : (target / actual) * 100;
+  if (direction === "MILESTONE") return actual >= target ? 100 : (actual / target) * 100;
+  return (actual / target) * 100;
+}
+
+export const KPI_WEIGHT_LIMIT = "The total KPI weight for this employee exceeds 100% in the selected assessment period. Please adjust the KPI weight before submitting.";
+
+export function assessmentPeriodOf(goal: { assessmentPeriod?: string; startDate: string }) {
+  return goal.assessmentPeriod && /^\d{4}-\d{2}$/.test(goal.assessmentPeriod) ? goal.assessmentPeriod : goal.startDate.slice(0, 7);
+}
+
+export function kpiCountsTowardWeight(goal: { approvalStatus: string; status: string }) {
+  return Boolean(goal.approvalStatus) && goal.approvalStatus !== "REJECTED" && goal.status !== "CANCELLED";
+}
+
+export function kpiScorePoint(goal: { direction: string; target: number; current: number; score: number; evalStatus: string }) {
+  if (goal.evalStatus === "PENDING_FINAL" || goal.evalStatus === "FINALIZED") return goal.score;
+  return Math.min(100, Math.round(kpiAchievement(goal.direction, goal.target, goal.current) * 100) / 100);
+}
+
+export function weightedKpiScore(point: number, weight: number) {
+  return Math.round(point * weight) / 100;
+}
+
+export function kpiWorkflowStatus(goal: { approvalStatus: string; evalStatus: string; current: number; progressNote: string }) {
+  if (goal.approvalStatus === "DRAFT") return "DRAFT";
+  if (goal.approvalStatus === "PENDING") return "PENDING_APPROVAL";
+  if (goal.approvalStatus === "RETURNED" || goal.evalStatus === "RETURNED") return "RETURNED";
+  if (goal.approvalStatus === "REJECTED" || goal.evalStatus === "REJECTED") return "REJECTED";
+  if (goal.evalStatus === "EVAL_RETURNED") return "EVAL_RETURNED";
+  if (goal.evalStatus === "SUBMITTED") return "SUBMITTED_REVIEW";
+  if (goal.evalStatus === "PENDING_FINAL") return "PENDING_FINAL";
+  if (goal.evalStatus === "FINALIZED") return "FINALIZED";
+  if (goal.current > 0 || goal.progressNote.trim()) return "IN_WORK";
+  return "ACTIVE";
+}
+
+export function overallKpi(goals: { approvalStatus: string; status: string; evalStatus: string; weight: number; direction: string; target: number; current: number; score: number }[]) {
+  const counted = goals.filter(kpiCountsTowardWeight);
+  const weight = counted.reduce((sum, goal) => sum + goal.weight, 0);
+  const total = Math.round(counted.reduce((sum, goal) => sum + weightedKpiScore(kpiScorePoint(goal), goal.weight), 0) * 100) / 100;
+  const invalid = weight > 100;
+  const final = !invalid && counted.length > 0 && weight === 100 && counted.every((goal) => goal.evalStatus === "FINALIZED");
+  const status = counted.length > 0 && counted.every((goal) => goal.approvalStatus === "DRAFT") ? "DRAFT" : final ? "DONE" : "ON_PROGRESS";
+  return { weight, total, invalid, final, status };
 }
 
 export function leaveRemaining(input: {
@@ -248,6 +353,17 @@ export function leaveRemaining(input: {
   if (input.expiryDate && input.asOf > input.expiryDate) return 0;
   if (input.expiryMonth > 0 && monthNumber(input.asOf) > input.expiryMonth) return 0;
   return Math.max(0, input.entitled + input.carryIn - input.used);
+}
+
+export function cappedLeaveAllowance(input: { balanceMode: string; quotaDays: number; maxCalendarDays: number }): { entitled: number; calendar: boolean } | null {
+  if (input.balanceMode !== "NONE") return null;
+  if (input.maxCalendarDays > 0) return { entitled: input.maxCalendarDays, calendar: true };
+  if (input.quotaDays > 0) return { entitled: input.quotaDays, calendar: false };
+  return null;
+}
+
+export function cappedLeaveRemaining(entitled: number, used: number): number {
+  return Math.max(0, entitled - used);
 }
 
 export function policyEntitled(input: { mode: string; quotaDays: number; quotaPeriod: string; accrualRate: number; asOf: string }): number {
@@ -546,6 +662,129 @@ export function compensationIdr(validMinutes: number, basicSalary: number, hourl
   return Math.round((validMinutes / 60) * (basicSalary / hourlyDivisor) * multiplier);
 }
 
+export function compensationAmount(input: { validMinutes: number; basicSalary: number; hourlyDivisor: number; multiplier: number; payMethod?: string; fixedHourlyRate?: number }): number {
+  const formula = compensationIdr(input.validMinutes, input.basicSalary, input.hourlyDivisor, input.multiplier);
+  const hourly = input.fixedHourlyRate ?? 0;
+  const fixed = input.payMethod === "FIXED_HOURLY" || (input.payMethod !== "FORMULA" && input.payMethod !== "DAY_RATE" && hourly > 0);
+  if (fixed && hourly > 0 && input.validMinutes > 0) return Math.max(Math.round((input.validMinutes / 60) * hourly), formula);
+  return formula;
+}
+
+export type OvertimeDayKind = "NATIONAL" | "JOINT" | "COMPANY" | "WEEKEND" | "WEEKDAY";
+
+export function overtimeDayKind(input: { national: boolean; jointApplied: boolean; companyHoliday: boolean; scheduledWork: boolean }): OvertimeDayKind {
+  if (input.national) return "NATIONAL";
+  if (input.jointApplied) return "JOINT";
+  if (input.companyHoliday) return "COMPANY";
+  if (!input.scheduledWork) return "WEEKEND";
+  return "WEEKDAY";
+}
+
+export function overtimeMinuteSplit(input: {
+  requestStart: string;
+  requestEnd: string;
+  shiftStart: string;
+  shiftEnd: string;
+  clockIn: string;
+  clockOut: string;
+  allowBefore: boolean;
+  allowAfter: boolean;
+}): { first: number; second: number } {
+  if (!input.clockIn || !input.clockOut) return { first: 0, second: 0 };
+  const requested = span(input.requestStart, input.requestEnd);
+  const actual = span(input.clockIn, input.clockOut);
+  const shift = span(input.shiftStart, input.shiftEnd);
+  const shared: [number, number] = [Math.max(requested[0], actual[0]), Math.min(requested[1], actual[1])];
+  if (shared[1] <= shared[0]) return { first: 0, second: 0 };
+  const windows: [number, number][] = [];
+  if (input.allowBefore) windows.push([shift[0] - 1440, shift[0]]);
+  if (input.allowAfter) windows.push([shift[1], shift[1] + 1440]);
+  let first = 0;
+  let second = 0;
+  for (const window of windows) {
+    const start = Math.max(shared[0], window[0]);
+    const end = Math.min(shared[1], window[1]);
+    if (end <= start) continue;
+    if (end <= 1440) first += end - start;
+    else if (start >= 1440) second += end - start;
+    else {
+      first += 1440 - start;
+      second += end - 1440;
+    }
+  }
+  return { first, second };
+}
+
+export function allocateValidatedMinutes(payable: number, firstRaw: number, secondRaw: number): { first: number; second: number } {
+  const raw = firstRaw + secondRaw;
+  if (payable <= 0 || raw <= 0) return { first: 0, second: 0 };
+  if (secondRaw <= 0) return { first: payable, second: 0 };
+  if (firstRaw <= 0) return { first: 0, second: payable };
+  const second = Math.min(payable, Math.round((payable * secondRaw) / raw));
+  return { first: payable - second, second };
+}
+
+export function ratedOvertimeAmount(segments: { minutes: number; rate: number }[], formulaAmount: number): number {
+  const nominal = segments.reduce((sum, segment) => sum + (segment.minutes > 0 && segment.rate > 0 ? Math.round((segment.minutes / 60) * segment.rate) : 0), 0);
+  return Math.max(nominal, Math.max(0, formulaAmount));
+}
+
+export function fullPayrollColumn(line: { name: string; kind: string }): string {
+  if (line.kind === "INFO") return "";
+  if (line.kind === "INCENTIVE") return "A21";
+  const name = line.name.toLowerCase();
+  if (line.kind === "EARNING") {
+    if (name.includes("basic salary") || name.includes("gaji pokok")) return "A01";
+    if (name.includes("transport") || name.includes("makan")) return "A03";
+    if (name.includes("motor")) return "A06";
+    if (name.includes("marketing")) return "A08";
+    if (name.includes("jabatan")) return "A21";
+    if (name.includes("pajak") || name.includes("tax allowance")) return "B03";
+    if (name.includes("overtime") || name.includes("lembur")) return "L01";
+    return "TUL";
+  }
+  if (name.includes("unpaid") || name.includes("alpha")) return "D01";
+  if (name.includes("late") || name.includes("keterlambatan")) return "D02";
+  if (name.includes("jht") && !name.includes("employer") && !name.includes("pemberi")) return "D03";
+  if (name.includes("jp") && !name.includes("employer") && !name.includes("pemberi")) return "D05";
+  if (name.includes("kesehatan") && !name.includes("employer") && !name.includes("pemberi")) return "D07";
+  if (name.includes("pph")) return "D09";
+  if (name.includes("ganti rugi")) return "PG";
+  if (name.includes("loan") || name.includes("pinjaman")) return "PP";
+  return "PTL1";
+}
+
+export function lateDeductionAmount(lateMinutes: number, amountPerInterval: number, intervalMinutes = 1, capEnabled = false, dailyMax = 0): number {
+  if (lateMinutes <= 0 || amountPerInterval <= 0) return 0;
+  const interval = Math.max(1, intervalMinutes);
+  const raw = Math.floor(lateMinutes / interval) * amountPerInterval;
+  if (!capEnabled || dailyMax <= 0) return raw;
+  return Math.min(raw, dailyMax);
+}
+
+export function calendarDaysBetween(start: string, end: string): number {
+  const from = Date.parse(`${start}T00:00:00Z`);
+  const to = Date.parse(`${end}T00:00:00Z`);
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return Number.NaN;
+  return Math.round((to - from) / 86_400_000);
+}
+
+export function overtimeWithinSubmitWindow(workDate: string, today: string, enabled: boolean, maxDays: number): boolean {
+  if (!enabled) return true;
+  const days = calendarDaysBetween(workDate, today);
+  if (!Number.isFinite(days) || days < 0) return true;
+  return days <= Math.max(0, maxDays);
+}
+
+export function locationCheck(input: { lat: number; lng: number; accuracy: number | null; distanceMeters: number | null; radiusMeters: number }): "CLEAR" | "SUSPECTED" | "UNVERIFIED" {
+  if (!Number.isFinite(input.lat) || !Number.isFinite(input.lng)) return "UNVERIFIED";
+  if (input.accuracy == null || !Number.isFinite(input.accuracy)) return "UNVERIFIED";
+  if (input.accuracy <= 0) return "SUSPECTED";
+  if (input.accuracy > 100) return "UNVERIFIED";
+  if (input.radiusMeters > 0 && input.distanceMeters != null && input.distanceMeters > input.radiusMeters) return "SUSPECTED";
+  return "CLEAR";
+}
+
 export function employmentFactor(input: {
   prorate: boolean;
   periodStart: string;
@@ -588,7 +827,7 @@ export type RuleDefinition = {
   progressiveAnnual: { upTo: number | null; rate: number }[];
 };
 
-export type PayLine = { name: string; kind: "EARNING" | "DEDUCTION" | "INFO"; amount: number };
+export type PayLine = { name: string; kind: "EARNING" | "DEDUCTION" | "INFO" | "INCENTIVE"; amount: number };
 
 export type PayResult = {
   lines: PayLine[];
@@ -596,10 +835,38 @@ export type PayResult = {
   deduction: number;
   net: number;
   pph21: number;
+  pphCompany: number;
+  pphEmployee: number;
+  pphCompanyPercent: number;
   bpjsEmployee: number;
   bpjsEmployer: number;
   warnings: string[];
 };
+
+export function splitTaxShare(total: number, companyPercent: number): { company: number; employee: number; percent: number } {
+  const percent = Math.min(100, Math.max(0, Math.round(companyPercent)));
+  const company = Math.round((total * percent) / 100);
+  return { company, employee: total - company, percent };
+}
+
+export function effectiveCompanyPercent(input: {
+  asOf: string;
+  companyPercent: number;
+  companyFrom: string;
+  employee: { mode: string; companyPercent: number; effectiveFrom: string } | null;
+}): number {
+  const companyDefault = !input.companyFrom || input.companyFrom <= input.asOf ? input.companyPercent : 0;
+  const row = input.employee;
+  if (!row || row.mode === "DEFAULT" || (row.effectiveFrom && row.effectiveFrom > input.asOf)) return companyDefault;
+  if (row.mode === "COMPANY") return 100;
+  if (row.mode === "SHARED") return Math.min(100, Math.max(0, Math.round(row.companyPercent)));
+  return 0;
+}
+
+export function storedTaxShare(item: { pph21: number; pphCompany: number; pphEmployee: number; pphCompanyPercent: number }): { company: number; employee: number; percent: number } {
+  if (item.pphCompany === 0 && item.pphEmployee === 0) return { company: 0, employee: item.pph21, percent: 0 };
+  return { company: item.pphCompany, employee: item.pphEmployee, percent: item.pphCompanyPercent };
+}
 
 function money(value: number): number {
   return Math.round(value);
@@ -630,7 +897,11 @@ export function calculatePay(input: {
   workdaysInPeriod: number;
   lateMinutes: number;
   lateDeductionPerMinute: number;
-  adjustments: { name: string; kind: "EARNING" | "DEDUCTION"; amount: number }[];
+  lateDaysMinutes?: number[];
+  lateIntervalMinutes?: number;
+  lateCapEnabled?: boolean;
+  lateDailyMax?: number;
+  adjustments: { name: string; kind: "EARNING" | "DEDUCTION" | "INCENTIVE"; amount: number }[];
   thrAmount: number;
   bonusAmount: number;
   ptkp: string;
@@ -638,6 +909,19 @@ export function calculatePay(input: {
   jkkClass: number;
   bpjsKesEnabled: boolean;
   includeOvertime: boolean;
+  enrollment?: { jkn: boolean; jht: boolean; jkk: boolean; jkm: boolean; jp: boolean };
+  employmentType?: string;
+  periodStart?: string;
+  periodEnd?: string;
+  lastWorkingDay?: string;
+  priorGross?: number;
+  priorPph?: number;
+  priorMonths?: number;
+  priorPension?: number;
+  sameMonthGross?: number;
+  sameMonthPph?: number;
+  sameMonthKnown?: boolean;
+  companyTaxPercent?: number;
 }): PayResult {
   const lines: PayLine[] = [];
   const warnings: string[] = [];
@@ -653,15 +937,15 @@ export function calculatePay(input: {
       if (input.workdaysInPeriod <= 0 || basic <= 0) warnings.push("Unpaid leave was not priced because the working-day or salary base is zero.");
       else lines.push({ name: "Unpaid leave", kind: "DEDUCTION", amount: money((basic / input.workdaysInPeriod) * input.unpaidLeaveDays) });
     }
-    if (input.lateMinutes > 0 && input.lateDeductionPerMinute > 0) {
-      lines.push({ name: "Late deduction", kind: "DEDUCTION", amount: input.lateMinutes * input.lateDeductionPerMinute });
-    }
+    const lateDays = input.lateDaysMinutes ?? (input.lateMinutes > 0 ? [input.lateMinutes] : []);
+    const lateAmount = lateDays.reduce((sum, minutes) => sum + lateDeductionAmount(minutes, input.lateDeductionPerMinute, input.lateIntervalMinutes ?? 1, input.lateCapEnabled ?? false, input.lateDailyMax ?? 0), 0);
+    if (lateAmount > 0) lines.push({ name: "Late deduction", kind: "DEDUCTION", amount: lateAmount });
   }
   if (input.kind === "THR" && input.thrAmount > 0) lines.push({ name: "THR", kind: "EARNING", amount: input.thrAmount });
   if (input.kind === "BONUS" && input.bonusAmount > 0) lines.push({ name: "Bonus", kind: "EARNING", amount: input.bonusAmount });
   for (const adjustment of input.adjustments) lines.push({ name: adjustment.name, kind: adjustment.kind, amount: adjustment.amount });
 
-  const earnings = lines.filter((line) => line.kind === "EARNING").reduce((sum, line) => sum + line.amount, 0);
+  const earnings = lines.filter((line) => line.kind === "EARNING" || line.kind === "INCENTIVE").reduce((sum, line) => sum + line.amount, 0);
   let wageBase = 0;
   if (input.kind === "REGULAR") {
     wageBase = basic + input.components.filter((row) => row.kind === "EARNING" && row.calc === "FIXED").reduce((sum, row) => sum + row.amount, 0);
@@ -680,7 +964,13 @@ export function calculatePay(input: {
     const kesBase = Math.min(wageBase, rule.kesCap);
     const jpBase = Math.min(wageBase, rule.jpCap);
     const classIndex = Math.min(Math.max(input.jkkClass, 1), rule.jkkByClass.length) - 1;
-    if (input.bpjsKesEnabled) {
+    const enrolled = input.enrollment;
+    const jknOn = enrolled ? enrolled.jkn : input.bpjsKesEnabled;
+    const jhtOn = enrolled ? enrolled.jht : true;
+    const jpOn = enrolled ? enrolled.jp : true;
+    const jkmOn = enrolled ? enrolled.jkm : true;
+    const jkkOn = enrolled ? enrolled.jkk : true;
+    if (jknOn) {
       const employee = money(kesBase * rule.kesEmployee);
       const employer = money(kesBase * rule.kesEmployer);
       bpjsEmployee += employee;
@@ -688,29 +978,53 @@ export function calculatePay(input: {
       lines.push({ name: "BPJS Kesehatan (employee)", kind: "DEDUCTION", amount: employee });
       lines.push({ name: "BPJS Kesehatan (employer)", kind: "INFO", amount: employer });
     }
-    const jhtEmployee = money(wageBase * rule.jhtEmployee);
-    const jhtEmployer = money(wageBase * rule.jhtEmployer);
-    const jpEmployee = money(jpBase * rule.jpEmployee);
-    const jpEmployer = money(jpBase * rule.jpEmployer);
-    const jkm = money(wageBase * rule.jkmEmployer);
-    const jkk = money(wageBase * rule.jkkByClass[classIndex]);
+    const jhtEmployee = jhtOn ? money(wageBase * rule.jhtEmployee) : 0;
+    const jhtEmployer = jhtOn ? money(wageBase * rule.jhtEmployer) : 0;
+    const jpEmployee = jpOn ? money(jpBase * rule.jpEmployee) : 0;
+    const jpEmployer = jpOn ? money(jpBase * rule.jpEmployer) : 0;
+    const jkm = jkmOn ? money(wageBase * rule.jkmEmployer) : 0;
+    const jkk = jkkOn ? money(wageBase * rule.jkkByClass[classIndex]) : 0;
     bpjsEmployee += jhtEmployee + jpEmployee;
     bpjsEmployer += jhtEmployer + jpEmployer + jkm + jkk;
-    lines.push({ name: "JHT (employee)", kind: "DEDUCTION", amount: jhtEmployee });
-    lines.push({ name: "JP (employee)", kind: "DEDUCTION", amount: jpEmployee });
-    lines.push({ name: "BPJS Ketenagakerjaan (employer)", kind: "INFO", amount: jhtEmployer + jpEmployer + jkm + jkk });
+    if (jhtOn) lines.push({ name: "JHT (employee)", kind: "DEDUCTION", amount: jhtEmployee });
+    if (jpOn) lines.push({ name: "JP (employee)", kind: "DEDUCTION", amount: jpEmployee });
+    if (jhtOn) lines.push({ name: "JHT (employer)", kind: "INFO", amount: jhtEmployer });
+    if (jpOn) lines.push({ name: "JP (employer)", kind: "INFO", amount: jpEmployer });
+    if (jkmOn) lines.push({ name: "JKM (employer)", kind: "INFO", amount: jkm });
+    if (jkkOn) lines.push({ name: "JKK (employer)", kind: "INFO", amount: jkk });
   }
 
   let pph21 = 0;
   if (applyStatutory) {
-    const ptkp = input.rule.ptkpAnnual[input.ptkp];
-    if (ptkp == null) warnings.push(`PTKP status ${input.ptkp} is not in the active platform rule, so PPh 21 was not calculated.`);
-    else {
-      const annualTaxable = Math.max(0, (earnings - bpjsEmployee) * 12 - ptkp);
-      pph21 = money(progressiveAnnualTax(annualTaxable, input.rule.progressiveAnnual) / 12);
-      lines.push({ name: "PPh 21", kind: "DEDUCTION", amount: pph21 });
-    }
+    const pensionThisPeriod = lines.find((line) => line.name === "JP (employee)")?.amount ?? 0;
+    const withheld = withholdPph21({
+      kind: input.kind,
+      earnings,
+      ptkpStatus: input.ptkp,
+      ptkpAnnual: input.rule.ptkpAnnual,
+      brackets: input.rule.progressiveAnnual,
+      pensionThisPeriod,
+      employmentType: input.employmentType,
+      periodStart: input.periodStart,
+      periodEnd: input.periodEnd,
+      lastWorkingDay: input.lastWorkingDay,
+      priorGross: input.priorGross,
+      priorPph: input.priorPph,
+      priorMonths: input.priorMonths,
+      priorPension: input.priorPension,
+      sameMonthGross: input.sameMonthGross,
+      sameMonthPph: input.sameMonthPph,
+      sameMonthKnown: input.sameMonthKnown,
+    });
+    warnings.push(...withheld.warnings);
+    pph21 = withheld.amount;
+    if (pph21 !== 0) lines.push({ name: "PPh 21", kind: "DEDUCTION", amount: pph21 });
   }
+  const share = splitTaxShare(pph21, input.companyTaxPercent ?? 0);
+  const taxLine = lines.find((line) => line.name === "PPh 21" && line.kind === "DEDUCTION");
+  if (taxLine) taxLine.amount = share.employee;
+  if (taxLine && taxLine.amount === 0) lines.splice(lines.indexOf(taxLine), 1);
+  if (share.company !== 0) lines.push({ name: "PPh 21 borne by company", kind: "INFO", amount: share.company });
 
   const deduction = lines.filter((line) => line.kind === "DEDUCTION").reduce((sum, line) => sum + line.amount, 0);
   return {
@@ -719,10 +1033,32 @@ export function calculatePay(input: {
     deduction,
     net: earnings - deduction,
     pph21,
+    pphCompany: share.company,
+    pphEmployee: share.employee,
+    pphCompanyPercent: share.percent,
     bpjsEmployee,
     bpjsEmployer,
     warnings,
   };
+}
+
+export function positionIdAsOf(currentPositionId: string | null, events: { effectiveDate: string; beforeJson: string }[], asOf: string): string | null {
+  const later = events.filter((event) => event.effectiveDate > asOf).sort((a, b) => a.effectiveDate.localeCompare(b.effectiveDate));
+  if (!later.length) return currentPositionId || null;
+  try {
+    const before = JSON.parse(later[0].beforeJson) as { positionId?: string | null };
+    if ("positionId" in before) return before.positionId || null;
+  } catch {
+    return currentPositionId || null;
+  }
+  return currentPositionId || null;
+}
+
+export function componentApplies(input: { active: boolean; scope: string; effectiveFrom: string; levelIds: string[]; periodEnd: string; employeeLevelId: string | null }): boolean {
+  if (!input.active) return false;
+  if (input.effectiveFrom && input.effectiveFrom > input.periodEnd) return false;
+  if (input.scope !== "LEVEL") return true;
+  return Boolean(input.employeeLevelId && input.levelIds.includes(input.employeeLevelId));
 }
 
 export function onboardingGaps(input: {

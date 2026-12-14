@@ -1,11 +1,12 @@
 import { prisma } from "@/lib/db";
 import { hasPerm, type Ctx } from "@/lib/context";
 import { formatIdr } from "@/lib/format";
+import { storedTaxShare } from "@/lib/domain";
 import { employeeWhere, requireCompany } from "./scope";
 
 export type ReportTable = { title: string; columns: string[]; rows: string[][] };
 
-export async function buildReport(ctx: Ctx, category: string, filters: { from: string; to: string; branchId: string; departmentId: string; locationId: string }): Promise<ReportTable> {
+export async function buildReport(ctx: Ctx, category: string, filters: { from: string; to: string; branchId: string; departmentId: string; locationId: string; employee?: string }): Promise<ReportTable> {
   if (category === "payroll" && !hasPerm(ctx, "reports.payroll")) throw new Error("Payroll reports require the payroll report permission.");
   else if (category === "tax" && !hasPerm(ctx, "tax.view")) throw new Error("Tax reports require tax permission.");
   else if (!["payroll", "tax"].includes(category) && !hasPerm(ctx, "reports.view")) throw new Error("You do not have permission to view this report.");
@@ -63,8 +64,14 @@ export async function buildReport(ctx: Ctx, category: string, filters: { from: s
     if (category === "tax") {
       return {
         title: "Tax and statutory report",
-        columns: ["Period", "Employee", "PPh 21", "BPJS employee", "BPJS employer"],
-        rows: items.map((item) => [item.period.name, item.employee.fullName, formatIdr(item.pph21), formatIdr(item.bpjsEmployee), formatIdr(item.bpjsEmployer)]),
+        columns: ["Period", "Employee", "PPh 21", "Company (%)", "Company share", "Employee (%)", "Employee share", "BPJS employee", "BPJS employer"],
+        rows: items.filter((item) => {
+          const needle = (filters.employee || "").trim().toLowerCase();
+          return !needle || item.employee.fullName.toLowerCase().includes(needle) || item.employee.employeeCode.toLowerCase().includes(needle);
+        }).map((item) => {
+          const share = storedTaxShare(item);
+          return [item.period.name, item.employee.fullName, formatIdr(item.pph21), `${share.percent}%`, formatIdr(share.company), `${100 - share.percent}%`, formatIdr(share.employee), formatIdr(item.bpjsEmployee), formatIdr(item.bpjsEmployer)];
+        }),
       };
     }
     return {

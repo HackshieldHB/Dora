@@ -6,10 +6,19 @@ import { hasPerm, type Ctx } from "@/lib/context";
 import { assertDecision } from "@/lib/decision";
 import {
   addDays,
+  allocateValidatedMinutes,
   attendanceCorrectionAllowed,
+  compensationAmount,
   compensationIdr,
+  locationCheck,
+  overtimeDayKind,
+  overtimeMinuteSplit,
+  overtimeWithinSubmitWindow,
+  ratedOvertimeAmount,
   clockOutIsEarly,
   calendarDays,
+  cappedLeaveAllowance,
+  cappedLeaveRemaining,
   countLeaveDays,
   distanceMeters,
   outsideWorkplace,
@@ -25,12 +34,14 @@ import {
   serviceMonths,
   validOvertimeMinutes,
   weekday,
+  resolveAssignee,
+  type OvertimeDayKind,
 } from "@/lib/domain";
+import { publicHolidays } from "@/lib/holidays";
 import { todayJakarta, timeJakarta, yearOf } from "@/lib/format";
 import { employeeWhere, requireCompany } from "./scope";
 import { lockedPeriodForDate } from "./access";
 import { recordAdjustment } from "./payroll";
-import { resolveAssignee } from "@/lib/domain";
 import { commitApproval, planApproval, stageDecision } from "./workflow";
 
 async function ownEmployee(ctx: Ctx) {
@@ -56,7 +67,13 @@ async function assertAtWorkplace(locationId: string, lat: number, lng: number, d
   throw new Error(`You are ${Math.round(away)} m from ${place.name}. The office radius is ${place.radiusMeters} m, so ${saved}. Use Where you worked for a client site or outside the office.`);
 }
 
-export async function clock(ctx: Ctx, direction: "in" | "out", input: { lat: number; lng: number; photo: File }) {
+async function recordLocationCheck(locationId: string, lat: number, lng: number, accuracy: number | null) {
+  const place = locationId ? await prisma.workLocation.findUnique({ where: { id: locationId } }) : null;
+  const distance = place?.lat != null && place.lng != null ? distanceMeters(lat, lng, place.lat, place.lng) : null;
+  return locationCheck({ lat, lng, accuracy, distanceMeters: distance, radiusMeters: place?.radiusMeters ?? 0 });
+}
+
+export async function clock(ctx: Ctx, direction: "in" | "out", input: { lat: number; lng: number; accuracy: number | null; photo: File }) {
   if (!hasPerm(ctx, "attendance.self")) throw new Error("You do not have permission to clock attendance.");
   if (!Number.isFinite(input.lat) || !Number.isFinite(input.lng) || input.photo.size === 0) {
     throw new Error("GPS and a photo are required. The attendance record was not saved.");
@@ -86,6 +103,7 @@ export async function clock(ctx: Ctx, direction: "in" | "out", input: { lat: num
     const shift = swapped || schedule?.shift;
     if (!shift) throw new Error("There is no working shift for today.");
     await assertAtWorkplace(employee.locationId || "", input.lat, input.lng, "in");
+    const inCheck = await recordLocationCheck(employee.locationId || "", input.lat, input.lng, input.accuracy);
     const photoId = await saveEmployeeFile({ companyId, employeeId: employee.id, file: input.photo });
     const late = lateMinutes(time, shift.startTime, policy?.graceMinutes ?? 0);
     await prisma.attendanceRecord.upsert({
@@ -101,6 +119,8 @@ export async function clock(ctx: Ctx, direction: "in" | "out", input: { lat: num
         inLat: input.lat,
         inLng: input.lng,
         inPhotoId: photoId,
+        inAccuracy: input.accuracy,
+        inLocationCheck: inCheck,
         status: late > 0 ? "LATE" : "PRESENT",
         lateMinutes: late,
         source: "CLOCK",
@@ -113,6 +133,8 @@ export async function clock(ctx: Ctx, direction: "in" | "out", input: { lat: num
         inLat: input.lat,
         inLng: input.lng,
         inPhotoId: photoId,
+        inAccuracy: input.accuracy,
+        inLocationCheck: inCheck,
         status: late > 0 ? "LATE" : "PRESENT",
         lateMinutes: late,
         source: "CLOCK",
@@ -124,6 +146,7 @@ export async function clock(ctx: Ctx, direction: "in" | "out", input: { lat: num
   }
   if (!open) throw new Error("There is no open clock-in to close.");
   await assertAtWorkplace(employee.locationId || "", input.lat, input.lng, "out");
+  const outCheck = await recordLocationCheck(employee.locationId || "", input.lat, input.lng, input.accuracy);
   const photoId = await saveEmployeeFile({ companyId, employeeId: employee.id, file: input.photo });
   const leave = await prisma.leaveRequest.findFirst({
     where: { employeeId: employee.id, status: "APPROVED", halfDay: true, startDate: open.workDate },
@@ -145,6 +168,8 @@ export async function clock(ctx: Ctx, direction: "in" | "out", input: { lat: num
       outLat: input.lat,
       outLng: input.lng,
       outPhotoId: photoId,
+      outAccuracy: input.accuracy,
+      outLocationCheck: outCheck,
       status: early && open.status === "PRESENT" ? "EARLY" : open.status,
     },
   });
@@ -184,12 +209,13 @@ export async function refreshOvertimeForDate(employeeId: string, workDate: strin
   const policy = await prisma.overtimePolicy.findUnique({ where: { companyId: employee.companyId } });
   const attendance = await prisma.attendanceRecord.findUnique({ where: { employeeId_workDate: { employeeId, workDate } } });
   const requests = await prisma.overtimeRequest.findMany({ where: { employeeId, workDate, status: "APPROVED" } });
+  const kindOf = await overtimeKindFor(employeeId, employee.companyId, [workDate, addDays(workDate, 1)]);
   for (const request of requests) {
     if (request.payrollPeriodId) {
       const period = await prisma.payrollPeriod.findUnique({ where: { id: request.payrollPeriodId } });
       if (period?.status === "LOCKED") continue;
     }
-    const result = validOvertimeMinutes({
+    const timing = {
       requestStart: request.startTime,
       requestEnd: request.endTime,
       shiftStart: attendance?.shiftStart || "08:00",
@@ -200,18 +226,93 @@ export async function refreshOvertimeForDate(employeeId: string, workDate: strin
       allowAfter: policy?.allowAfter ?? true,
       roundingMinutes: policy?.roundingMinutes ?? 1,
       maxHoursPerDay: policy?.maxHoursPerDay ?? 0,
-    });
+    };
+    const result = validOvertimeMinutes(timing);
+    const pay = overtimePay(policy, employee.basicSalary, workDate, result.minutes, timing, kindOf);
     await prisma.overtimeRequest.update({
       where: { id: request.id },
       data: {
         validMinutes: result.minutes,
-        compensationIdr: compensationIdr(result.minutes, employee.basicSalary, policy?.hourlyDivisor ?? 173, policy?.multiplier ?? 1.5),
+        compensationIdr: pay.compensationIdr,
         compensationStatus: result.status,
         reviewNote: result.reason,
         reviewedBy: "",
+        dayKind: pay.dayKind,
+        appliedRate: pay.appliedRate,
+        rateDetail: pay.rateDetail,
       },
     });
   }
+}
+
+async function overtimeKindFor(employeeId: string, companyId: string, dates: string[]) {
+  const unique = [...new Set(dates)];
+  const holidays = await prisma.holiday.findMany({ where: { companyId, date: { in: unique } } });
+  const schedules = await prisma.employeeSchedule.findMany({ where: { employeeId } });
+  const official = new Map<string, "NATIONAL" | "JOINT">();
+  for (const year of new Set(unique.map((date) => Number(date.slice(0, 4))))) {
+    for (const day of publicHolidays(year).days) official.set(day.date, day.kind);
+  }
+  const listed = new Set(holidays.map((row) => row.date));
+  return (date: string): OvertimeDayKind => {
+    const officialKind = official.get(date);
+    const onCalendar = listed.has(date);
+    return overtimeDayKind({
+      national: onCalendar && officialKind === "NATIONAL",
+      jointApplied: onCalendar && officialKind === "JOINT",
+      companyHoliday: onCalendar && officialKind !== "NATIONAL" && officialKind !== "JOINT",
+      scheduledWork: schedules.some((row) => Boolean(row.shiftId) && row.dayOfWeek === weekday(date) && scheduleActive(row, date)),
+    });
+  };
+}
+
+function overtimePay(
+  policy: { payMethod: string; fixedHourlyRate: number; hourlyDivisor: number; multiplier: number; weekdayRate: number; weekendRate: number; nationalRate: number; jointRate: number; companyRate: number } | null,
+  basicSalary: number,
+  workDate: string,
+  minutes: number,
+  timing: { requestStart: string; requestEnd: string; shiftStart: string; shiftEnd: string; clockIn: string; clockOut: string; allowBefore: boolean; allowAfter: boolean },
+  kindOf: (date: string) => OvertimeDayKind,
+) {
+  const formula = compensationIdr(minutes, basicSalary, policy?.hourlyDivisor ?? 173, policy?.multiplier ?? 1.5);
+  const method = policy?.payMethod === "DAY_RATE" || policy?.payMethod === "FIXED_HOURLY" ? policy.payMethod : "FORMULA";
+  if (method !== "DAY_RATE") {
+    const amount = compensationAmount({
+      validMinutes: minutes,
+      basicSalary,
+      hourlyDivisor: policy?.hourlyDivisor ?? 173,
+      multiplier: policy?.multiplier ?? 1.5,
+      payMethod: method,
+      fixedHourlyRate: policy?.fixedHourlyRate,
+    });
+    const hourly = method === "FIXED_HOURLY" ? policy?.fixedHourlyRate ?? 0 : 0;
+    return {
+      compensationIdr: amount,
+      dayKind: kindOf(workDate),
+      appliedRate: hourly,
+      rateDetail: method === "FIXED_HOURLY" && amount > Math.round((minutes / 60) * hourly) ? "FIXED_HOURLY; formula minimum applied" : method,
+    };
+  }
+  const split = overtimeMinuteSplit(timing);
+  const parts = allocateValidatedMinutes(minutes, split.first, split.second);
+  const segments = [
+    { date: workDate, minutes: parts.first },
+    ...(parts.second > 0 ? [{ date: addDays(workDate, 1), minutes: parts.second }] : []),
+  ].filter((segment) => segment.minutes > 0);
+  const rated = segments.map((segment) => {
+    const kind = kindOf(segment.date);
+    const rate = kind === "WEEKDAY" ? policy?.weekdayRate ?? 0 : kind === "WEEKEND" ? policy?.weekendRate ?? 0 : kind === "NATIONAL" ? policy?.nationalRate ?? 0 : kind === "JOINT" ? policy?.jointRate ?? 0 : policy?.companyRate ?? 0;
+    return { ...segment, kind, rate };
+  });
+  const amount = ratedOvertimeAmount(rated, formula);
+  const nominal = rated.reduce((sum, segment) => sum + (segment.minutes > 0 && segment.rate > 0 ? Math.round((segment.minutes / 60) * segment.rate) : 0), 0);
+  const detail = rated.map((segment) => `${segment.kind} ${segment.minutes} ${segment.rate}`).join("; ");
+  return {
+    compensationIdr: amount,
+    dayKind: rated.map((segment) => segment.kind).join("+") || kindOf(workDate),
+    appliedRate: rated.length === 1 ? rated[0].rate : 0,
+    rateDetail: amount > nominal ? `DAY_RATE ${detail}; formula minimum applied` : `DAY_RATE ${detail}`,
+  };
 }
 
 export async function submitLeave(ctx: Ctx, input: { leaveTypeId: string; startDate: string; endDate: string; halfDay: boolean; halfStart?: string; halfEnd?: string; reason: string; attachment: File | null; cover: "yes" | "no"; coverId?: string; existingId?: string }) {
@@ -248,6 +349,13 @@ export async function submitLeave(ctx: Ctx, input: { leaveTypeId: string; startD
   if (type.balanceMode === "NONE" && type.quotaDays > 0 && days > type.quotaDays) {
     throw new Error(`This leave allows at most ${type.quotaDays} working days in one request.`);
   }
+  const eventCap = cappedLeaveAllowance(type);
+  if (eventCap) {
+    const pending = await pendingLeaveDays(employee.id, type.id, input.startDate, "EVENT");
+    if (days + pending > await eventRemaining(employee.id, type.id, eventCap.entitled)) {
+      throw new Error("The available balance is not enough for this request.");
+    }
+  }
   const existing = await prisma.leaveRequest.findMany({
     where: { employeeId: employee.id, status: { in: ["PENDING", "APPROVED", "CANCEL_PENDING"] } },
   });
@@ -260,10 +368,11 @@ export async function submitLeave(ctx: Ctx, input: { leaveTypeId: string; startD
     const balance = await ensureBalance(employee.id, type.id, year, entitled);
     const previous = await prisma.leaveBalance.findUnique({ where: { employeeId_leaveTypeId_year: { employeeId: employee.id, leaveTypeId: type.id, year: year - 1 } } });
     const used = await quotaUsed(employee.id, type, input.startDate, balance.used);
+    const pending = type.quotaPeriod === "MONTHLY" ? 0 : await pendingLeaveDays(employee.id, type.id, input.startDate, "YEARLY");
     const remaining = leaveRemaining({
       mode: type.balanceMode,
       entitled,
-      used,
+      used: used + pending,
       carryIn: type.quotaPeriod === "MONTHLY" ? 0 : carryIn(previous, type.carryForwardDays),
       expiryMonth: type.expiryMonth,
       expiryDate: type.expiryDate,
@@ -401,6 +510,13 @@ export async function decideLeave(ctx: Ctx, requestId: string, decision: "APPROV
       });
       if (request.days > remaining) throw new Error("The balance is no longer enough to approve this request.");
       await prisma.leaveBalance.update({ where: { id: balance.id }, data: { used: balance.used + request.days } });
+    } else {
+      const eventCap = cappedLeaveAllowance(request.leaveType);
+      if (eventCap) {
+        const balance = await ensureEventBalance(request.employeeId, request.leaveTypeId, eventCap.entitled);
+        if (request.days > cappedLeaveRemaining(eventCap.entitled, balance.used)) throw new Error("The balance is no longer enough to approve this request.");
+        await prisma.leaveBalance.update({ where: { id: balance.id }, data: { entitled: eventCap.entitled, used: balance.used + request.days } });
+      }
     }
     await prisma.$transaction([
       prisma.leaveRequest.update({ where: { id: request.id }, data: { status: "APPROVED", decisionNote: note, approverId: ctx.userId } }),
@@ -419,6 +535,20 @@ export async function decideLeave(ctx: Ctx, requestId: string, decision: "APPROV
   const owner = await prisma.user.findFirst({ where: { employeeId: request.employeeId } });
   if (owner) await notify(owner.id, `Leave ${decision.toLowerCase()}`, note || request.leaveType.name, "/me/leave");
   await audit(ctx, "leave.decide", "LeaveRequest", request.id, decision);
+}
+
+async function pendingLeaveDays(employeeId: string, leaveTypeId: string, startDate: string, period: "YEARLY" | "EVENT") {
+  const year = yearOf(startDate);
+  const rows = await prisma.leaveRequest.findMany({
+    where: {
+      employeeId,
+      leaveTypeId,
+      status: "PENDING",
+      ...(period === "YEARLY" ? { startDate: { gte: `${year}-01-01`, lte: `${year}-12-31` } } : {}),
+    },
+    select: { days: true },
+  });
+  return rows.reduce((sum, row) => sum + row.days, 0);
 }
 
 async function quotaUsed(employeeId: string, type: { id: string; quotaPeriod: string }, startDate: string, yearlyUsed: number, statuses = ["PENDING", "APPROVED", "CANCEL_PENDING"]) {
@@ -456,7 +586,8 @@ export async function cancelLeave(ctx: Ctx, requestId: string) {
   const hrs = await usersWithPermission(employee.companyId, "leave.manage");
   if (mode === "HR" && hrs.length === 0) throw new Error("No HR user is available to review this cancellation.");
   if (mode === "DIRECT") {
-    await restoreLeave(request.employeeId, request.leaveTypeId, request.leaveType.balanceMode, request.startDate, request.days);
+    const eventCap = cappedLeaveAllowance(request.leaveType);
+    await restoreLeave(request.employeeId, request.leaveTypeId, request.leaveType.balanceMode, request.startDate, request.days, eventCap ? { entitled: eventCap.entitled, used: await approvedLeaveDays(request.employeeId, request.leaveTypeId) } : undefined);
     await clearLeaveAttendance(request.employeeId, request.startDate, request.endDate);
     await prisma.leaveRequest.update({ where: { id: request.id }, data: { status: "CANCELLED", decisionNote: "Cancelled by employee before the start date." } });
     if (request.approverId) await notify(request.approverId, "Leave cancelled", `${employee.fullName} cancelled leave before it started.`, "/leave/history");
@@ -483,11 +614,29 @@ export async function cancelLeave(ctx: Ctx, requestId: string) {
   return "The cancellation was sent to HR.";
 }
 
-async function restoreLeave(employeeId: string, leaveTypeId: string, mode: string, startDate: string, days: number) {
-  if (mode === "NONE") return;
-  const balance = await prisma.leaveBalance.findUnique({
-    where: { employeeId_leaveTypeId_year: { employeeId, leaveTypeId, year: yearOf(startDate) } },
-  });
+async function eventRemaining(employeeId: string, leaveTypeId: string, entitled: number) {
+  const balance = await prisma.leaveBalance.findUnique({ where: { employeeId_leaveTypeId_year: { employeeId, leaveTypeId, year: 0 } } });
+  const used = balance ? balance.used : await approvedLeaveDays(employeeId, leaveTypeId);
+  return cappedLeaveRemaining(entitled, used);
+}
+
+async function approvedLeaveDays(employeeId: string, leaveTypeId: string) {
+  const rows = await prisma.leaveRequest.findMany({ where: { employeeId, leaveTypeId, status: "APPROVED" }, select: { days: true } });
+  return rows.reduce((sum, row) => sum + row.days, 0);
+}
+
+async function ensureEventBalance(employeeId: string, leaveTypeId: string, entitled: number) {
+  const existing = await prisma.leaveBalance.findUnique({ where: { employeeId_leaveTypeId_year: { employeeId, leaveTypeId, year: 0 } } });
+  if (existing) return existing;
+  return prisma.leaveBalance.create({ data: { employeeId, leaveTypeId, year: 0, entitled, used: await approvedLeaveDays(employeeId, leaveTypeId) } });
+}
+
+async function restoreLeave(employeeId: string, leaveTypeId: string, mode: string, startDate: string, days: number, createFrom?: { entitled: number; used: number }) {
+  const year = mode === "NONE" ? 0 : yearOf(startDate);
+  let balance = await prisma.leaveBalance.findUnique({ where: { employeeId_leaveTypeId_year: { employeeId, leaveTypeId, year } } });
+  if (!balance && createFrom) {
+    balance = await prisma.leaveBalance.create({ data: { employeeId, leaveTypeId, year, entitled: createFrom.entitled, used: createFrom.used } });
+  }
   if (!balance) return;
   await prisma.leaveBalance.update({ where: { id: balance.id }, data: { used: Math.max(0, balance.used - days) } });
 }
@@ -504,7 +653,9 @@ export async function decideLeaveCancel(ctx: Ctx, requestId: string, decision: "
   if (!request) throw new Error("The cancellation request was not found.");
   if (decision === "APPROVED") {
     if (restoreDays < 0 || restoreDays > request.days) throw new Error("Days to restore must be between zero and the original request.");
-    await restoreLeave(request.employeeId, request.leaveTypeId, request.leaveType.balanceMode, request.startDate, restoreDays);
+    const eventCap = cappedLeaveAllowance(request.leaveType);
+    const approved = eventCap ? await approvedLeaveDays(request.employeeId, request.leaveTypeId) : 0;
+    await restoreLeave(request.employeeId, request.leaveTypeId, request.leaveType.balanceMode, request.startDate, restoreDays, eventCap ? { entitled: eventCap.entitled, used: approved + request.days } : undefined);
     await clearLeaveAttendance(request.employeeId, request.startDate, request.endDate);
     await prisma.leaveRequest.update({ where: { id: request.id }, data: { status: "CANCELLED", decisionNote: note || `HR restored ${restoreDays} day(s).` } });
   } else {
@@ -529,9 +680,10 @@ export async function submitOvertime(ctx: Ctx, input: { workDate: string; startT
   const employee = await ownEmployee(ctx);
   const policy = await prisma.overtimePolicy.findUnique({ where: { companyId: employee.companyId } });
   if (!policy?.allowBefore && !policy?.allowAfter) throw new Error("Overtime is not enabled by company policy.");
-  const schedulesForDate = await prisma.employeeSchedule.findMany({ where: { employeeId: employee.id, dayOfWeek: weekday(input.workDate) }, include: { shift: true } });
-  const schedule = schedulesForDate.find((row) => row.shift && scheduleActive(row, input.workDate));
-  if (!schedule?.shift) throw new Error("There is no shift on that date.");
+  if (policy && !overtimeWithinSubmitWindow(input.workDate, todayJakarta(), policy.submitLimitEnabled, policy.submitLimitDays)) {
+    throw new Error(`Overtime can no longer be submitted because it is past the maximum of ${policy.submitLimitDays} days after the overtime date. Contact HR for more information.`);
+  }
+  const kindOf = await overtimeKindFor(employee.id, employee.companyId, [input.workDate]);
   const plan = await planApproval({ companyId: employee.companyId, workflowKey: "OVERTIME", requesterId: ctx.userId, employeeId: employee.id, taskModule: "OVERTIME" });
   let assignee = "";
   let managerId = "";
@@ -551,6 +703,8 @@ export async function submitOvertime(ctx: Ctx, input: { workDate: string; startT
       endTime: input.endTime,
       reason: input.reason,
       approverId: assignee,
+      dayKind: kindOf(input.workDate),
+      rateDetail: policy?.payMethod === "DAY_RATE" || policy?.payMethod === "FIXED_HOURLY" ? policy.payMethod : "FORMULA",
     },
   });
   const overtimeAssignees = await commitApproval({ plan, companyId: employee.companyId, workflowKey: "OVERTIME", taskModule: "OVERTIME", subjectId: request.id, requesterId: ctx.userId, employeeId: employee.id, title: `Overtime: ${employee.fullName} ${input.workDate}`, href: "/approvals/pending", fallbackAssigneeId: assignee, fallbackOriginalId: managerId });

@@ -1,4 +1,5 @@
 import { Tx, TInput, TTextarea } from "./locale";
+import { TrainingAssignees } from "./training-assignees";
 
 const CATEGORIES = ["Technical Skill", "Soft Skill", "Leadership", "Compliance", "Other"];
 
@@ -52,11 +53,7 @@ export function TrainingFields({
         </label>
         <label className="field"><Tx text={"Target"} /><TInput name="target" defaultValue={value?.target || ""} placeholder="Department, position, or employee" /></label>
         <label className="field"><Tx text={"Material link"} /><TInput name="materialUrl" defaultValue={value?.materialUrl || ""} placeholder="https://" /></label>
-        {employees ? (
-          <label className="field"><Tx text={"Assign an employee"} />
-            <select name="employeeId" defaultValue=""><option value="">—</option>{employees.map((person) => <option key={person.id} value={person.id}>{person.fullName}</option>)}</select>
-          </label>
-        ) : null}
+        {employees ? <TrainingAssignees employees={employees} /> : null}
       </div>
       <label className="field"><Tx text={"Training description"} /><TTextarea name="description" defaultValue={value?.description || ""} /></label>
       <label className="field"><Tx text={"Training objective"} /><TTextarea name="objective" defaultValue={value?.objective || ""} /></label>

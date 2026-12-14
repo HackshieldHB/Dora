@@ -1,15 +1,16 @@
 import { Tx, TTextarea, TInput } from "@/components/locale";
 import Link from "next/link";
+import type { ReactNode } from "react";
 import { notFound } from "next/navigation";
 import { requirePerm } from "@/lib/context";
 import { activationGaps, canSeeSalary, getEmployee } from "@/server/people";
 import { lookups } from "@/server/lookups";
-import { activateAction, contractAction, documentAction, inviteAction, saveEmployeeAction, warningAction } from "@/app/actions";
+import { activateAction, cancelEmploymentAction, contractAction, documentAction, inviteAction, saveEmployeeAction, warningAction } from "@/app/actions";
 import { translate } from "@/lib/i18n";
 import { Avatar, Banner, Status } from "@/components/ui";
 import { ChoiceButtons } from "@/components/choice-buttons";
 import { EmployeeForm } from "@/components/employee-form";
-import { formatIdr, currentMonth } from "@/lib/format";
+import { formatIdr, currentMonth, todayJakarta } from "@/lib/format";
 import { prisma } from "@/lib/db";
 
 export default async function EmployeeDetailPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ ok?: string; error?: string; tab?: string }> }) {
@@ -42,11 +43,11 @@ export default async function EmployeeDetailPage({ params, searchParams }: { par
         </div>
         <Status value={employee.status} />
         <div className="page-actions">
-          <Link className="btn secondary" href={`/employees/${id}/employment`}><Tx text={"Employment change"} /></Link>
           <Link className="btn secondary" href={`/employees/${id}/offboarding`}><Tx text={"Offboarding"} /></Link>
         </div>
       </div>
       <Banner ok={query.ok} error={query.error} />
+      <ScheduledChanges employee={employee} data={data} salary={salary} canManage={ctx.permissions.has("employees.manage")} />
       {review && ctx.permissions.has("employees.activate") ? (
         <div className="card" style={{ marginBottom: 12 }}>
           <strong><Tx text={"Ready to activate?"} /></strong>
@@ -91,7 +92,7 @@ export default async function EmployeeDetailPage({ params, searchParams }: { par
         <div className="card table-wrap">
           {employee.events.length === 0 ? <p><Tx text={"No employment history yet."} /></p> : (
             <table><thead><tr><th><Tx text={"Date"} /></th><th><Tx text={"Type"} /></th><th><Tx text={"Applied"} /></th><th><Tx text={"Detail"} /></th><th><Tx text={"Recorded"} /></th></tr></thead><tbody>
-              {employee.events.map((event) => <tr key={event.id}><td>{event.effectiveDate}</td><td>{event.changeType}</td><td>{event.applied ? "Yes" : "Scheduled"}</td><td>{historyDetail(event.afterJson, event.changeType)}</td><td>{event.createdAt.toISOString().slice(0, 16).replace("T", " ")}</td></tr>)}
+              {employee.events.map((event) => <tr key={event.id}><td>{event.effectiveDate}</td><td>{event.changeType}</td><td>{event.cancelled ? <Tx text="Cancelled" /> : event.applied ? <Tx text="Yes" /> : <Tx text="Scheduled" />}</td><td>{historyDetail(event.afterJson, event.changeType)}</td><td>{event.createdAt.toISOString().slice(0, 16).replace("T", " ")}</td></tr>)}
             </tbody></table>
           )}
         </div>
@@ -114,7 +115,49 @@ export default async function EmployeeDetailPage({ params, searchParams }: { par
   );
 }
 
+function ScheduledChanges({ employee, data, salary, canManage }: { employee: Awaited<ReturnType<typeof getEmployee>>; data: Awaited<ReturnType<typeof lookups>>; salary: boolean; canManage: boolean }) {
+  const today = todayJakarta();
+  const pending = employee.events.filter((event) => !event.applied && !event.cancelled && event.changeType !== "OFFBOARDING" && event.changeType !== "CANCELLED" && event.effectiveDate > today);
+  if (pending.length === 0) return null;
+  const nameOf = (rows: { id: string; name?: string; fullName?: string }[], id: string | null | undefined) => {
+    if (!id) return "—";
+    const row = rows.find((item) => item.id === id);
+    return row?.name || row?.fullName || "—";
+  };
+  const typeLabel = (value: string) => value === "CONTRACT" ? "Contract" : value === "PROBATION" ? "Probation" : "Permanent";
+  return (
+    <div className="card" style={{ marginBottom: 12 }}>
+      {pending.map((event) => {
+        let after: Record<string, unknown> = {};
+        try { after = JSON.parse(event.afterJson) as Record<string, unknown>; } catch { after = {}; }
+        const rows: { label: string; current: ReactNode; scheduled: ReactNode }[] = [];
+        const add = (label: string, current: ReactNode, scheduled: ReactNode, same: boolean) => {
+          if (!same) rows.push({ label, current, scheduled });
+        };
+        add("Department", nameOf(data.departments, employee.departmentId), nameOf(data.departments, String(after.departmentId || "")), (employee.departmentId || "") === String(after.departmentId || ""));
+        add("Position", nameOf(data.positions, employee.positionId), nameOf(data.positions, String(after.positionId || "")), (employee.positionId || "") === String(after.positionId || ""));
+        add("Branch", nameOf(data.branches, employee.branchId), nameOf(data.branches, String(after.branchId || "")), (employee.branchId || "") === String(after.branchId || ""));
+        add("Work location", nameOf(data.locations, employee.locationId), nameOf(data.locations, String(after.locationId || "")), (employee.locationId || "") === String(after.locationId || ""));
+        add("Supervisor", nameOf(data.employees, employee.managerId), nameOf(data.employees, String(after.managerId || "")), (employee.managerId || "") === String(after.managerId || ""));
+        add("Employment type", <Tx text={typeLabel(employee.employmentType)} />, <Tx text={typeLabel(String(after.employmentType || employee.employmentType))} />, employee.employmentType === String(after.employmentType || employee.employmentType));
+        add("Contract end", employee.contractEnd || "—", String(after.contractEnd || "") || "—", (employee.contractEnd || "") === String(after.contractEnd || ""));
+        if (salary) add("Basic salary", formatIdr(employee.basicSalary), formatIdr(Number(after.basicSalary || 0)), employee.basicSalary === Number(after.basicSalary || 0));
+        return (
+          <div key={event.id}>
+            <p className="banner warn"><Tx text="A change is scheduled and is not active yet." /> {event.effectiveDate}</p>
+            <div className="table-wrap"><table><thead><tr><th><Tx text="Field" /></th><th><Tx text="Current data" /></th><th><Tx text="Scheduled data" /></th><th><Tx text="Effective date" /></th></tr></thead><tbody>
+              {rows.map((row) => <tr key={row.label}><td><Tx text={row.label} /></td><td>{row.current}</td><td>{row.scheduled}</td><td>{event.effectiveDate}</td></tr>)}
+            </tbody></table></div>
+            {canManage ? <form action={cancelEmploymentAction}><TInput type="hidden" name="employeeId" value={employee.id} /><TInput type="hidden" name="eventId" value={event.id} /><button className="btn secondary" type="submit"><Tx text="Cancel scheduled change" /></button></form> : null}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function historyDetail(afterJson: string, changeType: string) {
+  if (changeType === "CANCELLED") return "Scheduled change cancelled.";
   if (changeType !== "OFFBOARDING") return afterJson;
   try {
     const after = JSON.parse(afterJson) as { exitType?: string; exitReason?: string; lastWorkingDay?: string; clearanceDone?: boolean; finalPayrollDone?: boolean; recordedBy?: string; status?: string };

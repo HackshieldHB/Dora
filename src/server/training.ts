@@ -83,14 +83,14 @@ export async function trainingOverview(ctx: Ctx) {
   const rows = await listTrainings(ctx);
   const today = todayJakarta();
   const teamOnly = ctx.dataScope === "DIRECT_REPORTS" && !hasPerm(ctx, "training.manage");
-  const participants = rows.flatMap((row) => row.participants.filter((person) => !teamOnly || person.employee.managerId === ctx.employeeId || person.employeeId === ctx.employeeId));
+  const participants = rows.flatMap((row) => row.participants.filter((person) => person.status !== "CANCELLED" && (!teamOnly || person.employee.managerId === ctx.employeeId || person.employeeId === ctx.employeeId)));
   const ratings = participants.map((person) => person.evaluation?.overall).filter((value): value is number => value != null);
   return {
     total: rows.length,
     active: rows.filter((row) => trainingPhase(row, today) === "UPCOMING" || trainingPhase(row, today) === "ONGOING").length,
     participants: participants.length,
     done: rows.filter((row) => trainingPhase(row, today) === "COMPLETED").length,
-    average: ratings.length ? Math.round((ratings.reduce((sum, value) => sum + value, 0) / ratings.length) * 10) / 10 : 0,
+    average: ratings.length ? Math.round((ratings.reduce((sum, value) => sum + value, 0) / ratings.length) * 10) / 10 : null,
     rows,
   };
 }
@@ -144,15 +144,20 @@ async function notifyEmployee(employeeId: string, title: string, body: string) {
   if (user) await notify(user.id, title, body, "/me/training");
 }
 
-export async function createTraining(ctx: Ctx, input: Parameters<typeof readTraining>[0] & { employeeId: string }) {
+export async function createTraining(ctx: Ctx, input: Parameters<typeof readTraining>[0] & { employeeIds: string[] }) {
   const companyId = assertManage(ctx);
   const data = readTraining(input);
-  if (input.employeeId) {
-    const employee = await prisma.employee.findFirst({ where: { id: input.employeeId, ...employeeWhere(ctx), status: { in: ["ACTIVE", "PENDING OFFBOARDING"] } } });
-    if (!employee) throw new Error("Choose an employee in your company.");
+  const employeeIds = [...new Set(input.employeeIds.map((id) => id.trim()).filter(Boolean))];
+  if (data.enrollment === "ASSIGNED" && employeeIds.length === 0) throw new Error("Assign at least one employee.");
+  if (data.enrollment === "ASSIGNED" && employeeIds.length > data.capacity) throw new Error("The number of assigned employees exceeds the available participant quota.");
+  if (data.enrollment === "ASSIGNED") {
+    const found = await prisma.employee.findMany({ where: { id: { in: employeeIds }, ...employeeWhere(ctx), status: { in: ["ACTIVE", "PENDING OFFBOARDING"] } }, select: { id: true } });
+    if (found.length !== employeeIds.length) throw new Error("Choose an employee in your company.");
   }
   const training = await prisma.training.create({ data: { ...data, companyId } });
-  if (input.employeeId) await assignParticipant(ctx, training.id, input.employeeId);
+  if (data.enrollment === "ASSIGNED") {
+    for (const employeeId of employeeIds) await assignParticipant(ctx, training.id, employeeId);
+  }
   await audit(ctx, "training.create", "Training", training.id, training.name);
   return training.id;
 }
