@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SAMPLE_RULE, calculatePay } from "@/lib/domain";
+import { SAMPLE_RULE, calculatePay, storedPph21View } from "@/lib/domain";
 import { isLastTaxMonth, lastMonthPph21, monthlyTerRate, terCategory } from "@/lib/tax-method";
 
 describe("PPh 21 TER", () => {
@@ -58,6 +58,22 @@ describe("PPh 21 TER", () => {
     expect(skipped.lines.some((line) => line.name.startsWith("JHT"))).toBe(true);
     const outsider = calculatePay({ ...base, employmentType: "DAILY" });
     expect(outsider.pph21).toBe(0);
+    expect(outsider.tax?.detail.method).toBe("NOT_CALCULATED");
+    expect(outsider.tax?.components).toEqual([]);
+    const december = calculatePay({
+      ...base,
+      periodStart: "2026-12-01",
+      periodEnd: "2026-12-31",
+      priorGross: 110_000_000,
+      priorPph: 2_200_000,
+      priorMonths: 11,
+    });
+    expect(december.tax?.detail.method).toBe("LAST_TAX_MONTH");
+    expect(december.tax?.detail.amount).toBe(december.pph21);
+    expect(december.tax?.components.reduce((sum, row) => sum + row.amount, 0)).toBe(december.tax?.detail.gross);
+    expect(december.tax?.components.some((row) => row.name === "Late deduction")).toBe(false);
+    expect(storedPph21View("", 0)).toBeNull();
+    expect(storedPph21View(JSON.stringify({ components: [], detail: { amount: 10 }, employee: 10, company: 0, percent: 0 }), 11)).toBeNull();
     expect(outsider.warnings.some((line) => line.includes("not used"))).toBe(true);
   });
 });

@@ -1,6 +1,6 @@
 /** Pure DORA rules. Persistence and permissions live outside this file. */
 
-import { withholdPph21 } from "@/lib/tax-method";
+import { withholdPph21, type Pph21Detail } from "@/lib/tax-method";
 
 export type PasswordPolicy = {
   minLength: number;
@@ -829,6 +829,14 @@ export type RuleDefinition = {
 
 export type PayLine = { name: string; kind: "EARNING" | "DEDUCTION" | "INFO" | "INCENTIVE"; amount: number };
 
+export type Pph21View = {
+  components: { name: string; amount: number }[];
+  detail: Pph21Detail;
+  employee: number;
+  company: number;
+  percent: number;
+};
+
 export type PayResult = {
   lines: PayLine[];
   gross: number;
@@ -841,7 +849,19 @@ export type PayResult = {
   bpjsEmployee: number;
   bpjsEmployer: number;
   warnings: string[];
+  tax: Pph21View | null;
 };
+
+export function storedPph21View(raw: string, pph21: number): Pph21View | null {
+  if (!raw) return null;
+  try {
+    const view = JSON.parse(raw) as Pph21View;
+    if (!view?.detail || view.detail.amount !== pph21 || !Array.isArray(view.components)) return null;
+    return view;
+  } catch {
+    return null;
+  }
+}
 
 export function splitTaxShare(total: number, companyPercent: number): { company: number; employee: number; percent: number } {
   const percent = Math.min(100, Math.max(0, Math.round(companyPercent)));
@@ -995,6 +1015,7 @@ export function calculatePay(input: {
   }
 
   let pph21 = 0;
+  let taxView: Pph21View | null = null;
   if (applyStatutory) {
     const pensionThisPeriod = lines.find((line) => line.name === "JP (employee)")?.amount ?? 0;
     const withheld = withholdPph21({
@@ -1019,8 +1040,29 @@ export function calculatePay(input: {
     warnings.push(...withheld.warnings);
     pph21 = withheld.amount;
     if (pph21 !== 0) lines.push({ name: "PPh 21", kind: "DEDUCTION", amount: pph21 });
+    const components = lines
+      .filter((line) => line.kind === "EARNING" || line.kind === "INCENTIVE")
+      .map((line) => ({ name: line.name, amount: line.amount }));
+    if (withheld.detail.method !== "NOT_CALCULATED" && withheld.detail.storedGross > 0) {
+      components.push({
+        name: withheld.detail.storedScope === "month" ? "Gross already recorded this tax month" : "Gross already stored this tax year",
+        amount: withheld.detail.storedGross,
+      });
+    }
+    taxView = {
+      components: withheld.detail.method === "NOT_CALCULATED" ? [] : components,
+      detail: withheld.detail,
+      employee: 0,
+      company: 0,
+      percent: 0,
+    };
   }
   const share = splitTaxShare(pph21, input.companyTaxPercent ?? 0);
+  if (taxView) {
+    taxView.employee = share.employee;
+    taxView.company = share.company;
+    taxView.percent = share.percent;
+  }
   const taxLine = lines.find((line) => line.name === "PPh 21" && line.kind === "DEDUCTION");
   if (taxLine) taxLine.amount = share.employee;
   if (taxLine && taxLine.amount === 0) lines.splice(lines.indexOf(taxLine), 1);
@@ -1039,6 +1081,7 @@ export function calculatePay(input: {
     bpjsEmployee,
     bpjsEmployer,
     warnings,
+    tax: taxView,
   };
 }
 

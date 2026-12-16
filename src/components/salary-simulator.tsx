@@ -1,8 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { Tx, TInput } from "@/components/locale";
 import { calculatePay, type PayResult, type RuleDefinition } from "@/lib/domain";
+import { Pph21Detail } from "@/components/pph21-detail";
 import { formatIdr } from "@/lib/format";
 import { TaxShareFields } from "@/components/tax-share-fields";
 
@@ -101,7 +102,14 @@ export function SalarySimulator({ initial, baseline, assumption }: { initial: In
           </tbody>
         </table>
       ) : null}
-      <div className="record-list">{shown.lines.filter((line) => line.kind !== "INFO").map((line) => <p className="record" key={line.name}><span>{line.name}</span><strong>{formatIdr(line.amount)}</strong></p>)}</div>
+      <div className="record-list">
+        {shown.lines.filter((line) => line.kind !== "INFO").map((line) => (
+          <Fragment key={line.name}>
+            {line.name === "PPh 21" && shown.tax && shown.tax.employee === line.amount ? <Pph21Detail tax={shown.tax} /> : <p className="record"><span>{line.name}</span><strong>{formatIdr(line.amount)}</strong></p>}
+          </Fragment>
+        ))}
+        {shown.tax && shown.tax.employee === 0 && !shown.lines.some((line) => line.name === "PPh 21") ? <Pph21Detail tax={shown.tax} /> : null}
+      </div>
       {shown.lines.some((line) => line.kind === "INFO") ? <p className="hint"><Tx text="Employer contributions are not deducted from take home pay." /></p> : null}
       <div className="record-list">{shown.lines.filter((line) => line.kind === "INFO").map((line) => <p className="record" key={line.name}><span>{line.name}</span><span>{formatIdr(line.amount)}</span></p>)}</div>
       {shown.warnings.map((warning) => <p className="hint" key={warning}><Tx text={warning} /></p>)}

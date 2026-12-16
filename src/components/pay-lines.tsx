@@ -6,6 +6,7 @@ import { Tx, TInput } from "@/components/locale";
 import { processingAdjustmentAction } from "@/app/actions";
 import { formatIdr } from "@/lib/format";
 import { PayslipBreakdown } from "@/components/payslip-breakdown";
+import type { Pph21View } from "@/lib/domain";
 
 type Adjustment = {
   id: string;
@@ -24,7 +25,7 @@ type Adjustment = {
   createdAt: string;
 };
 type Line = { name: string; kind: string; amount: number };
-type Item = { id: string; employeeId: string; employeeName: string; gross: number; deduction: number; net: number; pph21: number; lines?: Line[] };
+type Item = { id: string; employeeId: string; employeeName: string; gross: number; deduction: number; net: number; pph21: number; lines?: Line[]; tax?: Pph21View | null };
 
 function signed(value: number) {
   if (value > 0) return `+${formatIdr(value)}`;
@@ -89,7 +90,7 @@ export function PayLines({ periodId, canEdit, items, adjustments }: { periodId: 
                     <tr className="pay-detail">
                       <td colSpan={columns}>
                         <div className="pay-panel">
-                          <PayslipBreakdown lines={item.lines || []} gross={item.gross} deduction={item.deduction} net={item.net} />
+                          <PayslipBreakdown lines={item.lines || []} gross={item.gross} deduction={item.deduction} net={item.net} tax={item.tax ?? null} />
                         </div>
                       </td>
                     </tr>

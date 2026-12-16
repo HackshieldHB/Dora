@@ -11,7 +11,6 @@ import {
   canApprovePayroll,
   effectiveCompanyPercent,
   componentApplies,
-  positionIdAsOf,
   countLeaveDays,
   eachDate,
   employmentFactor,
@@ -64,22 +63,10 @@ function selectedComponents(rows: { name: string; kind: string; calc: string; am
   return rows.filter((row) => componentApplies({ active: row.active, scope: row.scope, effectiveFrom: row.effectiveFrom, levelIds: storedLevelIds(row.levelIds), periodEnd, employeeLevelId })).map((row) => ({ name: row.name, kind: row.kind as "EARNING" | "DEDUCTION", calc: row.calc as "FIXED" | "PERCENT_BASIC", amount: row.amount }));
 }
 
-async function levelByEmployee(companyId: string, employees: { id: string; positionId: string | null }[], asOf: string) {
-  const [positions, events] = await Promise.all([
-    prisma.position.findMany({ where: { companyId }, select: { id: true, levelId: true } }),
-    prisma.employmentEvent.findMany({ where: { employeeId: { in: employees.map((row) => row.id) } }, select: { employeeId: true, effectiveDate: true, beforeJson: true } }),
-  ]);
+async function levelByEmployee(companyId: string, employees: { id: string; positionId: string | null }[]) {
+  const positions = await prisma.position.findMany({ where: { companyId }, select: { id: true, levelId: true } });
   const levels = new Map(positions.map((row) => [row.id, row.levelId]));
-  const grouped = new Map<string, { effectiveDate: string; beforeJson: string }[]>();
-  for (const event of events) {
-    const list = grouped.get(event.employeeId) || [];
-    list.push(event);
-    grouped.set(event.employeeId, list);
-  }
-  return new Map(employees.map((employee) => {
-    const positionId = positionIdAsOf(employee.positionId, grouped.get(employee.id) || [], asOf);
-    return [employee.id, positionId ? levels.get(positionId) || null : null] as const;
-  }));
+  return new Map(employees.map((employee) => [employee.id, employee.positionId ? levels.get(employee.positionId) || null : null] as const));
 }
 
 function programOn(flag: boolean, start: string, periodEnd: string) {
@@ -192,7 +179,7 @@ async function attachDueLoans(ctx: Ctx, employeeId: string, period: { id: string
 
 export async function queueLoanInstallment(ctx: Ctx, loanId: string, periodId: string) {
   const companyId = requireCompany(ctx);
-  const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId, status: { in: ["DRAFT", "PROCESSED", "NEEDS_REVISION"] } } });
+  const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null, status: { in: ["DRAFT", "PROCESSED", "NEEDS_REVISION"] } } });
   if (!period || period.kind !== "REGULAR") throw new Error("Choose a draft or processed regular payroll period.");
   const loan = await prisma.employeeLoan.findFirst({ where: { id: loanId, companyId, status: "ACTIVE" }, include: { installments: true, employee: true } });
   if (!loan || loan.remaining <= 0) throw new Error("There is no active balance on this loan.");
@@ -220,7 +207,7 @@ export async function queueLoanInstallment(ctx: Ctx, loanId: string, periodId: s
 export async function processPayroll(ctx: Ctx, periodId: string) {
   if (!hasPerm(ctx, "payroll.prepare")) throw new Error("Prepare Payroll permission is required.");
   const companyId = requireCompany(ctx);
-  const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId } });
+  const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null } });
   if (!period) throw new Error("Payroll period not found.");
   if (period.status === "LOCKED" || period.status === "APPROVED" || period.status === "SUBMITTED") {
     throw new Error("This payroll can no longer be recalculated. Return it for revision or open a controlled adjustment period.");
@@ -232,7 +219,7 @@ export async function processPayroll(ctx: Ctx, periodId: string) {
   const policy = await prisma.attendancePolicy.findUnique({ where: { companyId } });
   const holidays = new Set((await prisma.holiday.findMany({ where: { companyId } })).map((row) => row.date));
   const employees = await prisma.employee.findMany({ where: { companyId, status: { in: ["ACTIVE", "PENDING OFFBOARDING", "INACTIVE"] } }, select: employeeSelect });
-  const employeeLevels = await levelByEmployee(companyId, employees, period.startDate);
+  const employeeLevels = await levelByEmployee(companyId, employees);
   const taxDefault = await prisma.taxShareDefault.findUnique({ where: { companyId } });
   const taxShares = new Map((await prisma.employeeTaxShare.findMany({ where: { companyId } })).map((row) => [row.employeeId, row]));
   const warnings: string[] = [];
@@ -318,6 +305,7 @@ export async function processPayroll(ctx: Ctx, periodId: string) {
       periodId: period.id,
       employeeId: employee.id,
       breakdown: JSON.stringify(result.lines),
+      taxJson: result.tax ? JSON.stringify(result.tax) : "",
       gross: result.gross,
       deduction: result.deduction,
       net: result.net,
@@ -360,7 +348,7 @@ async function unpaidLeaveDays(employeeId: string, start: string, end: string, w
 export async function submitPayroll(ctx: Ctx, periodId: string) {
   if (!hasPerm(ctx, "payroll.prepare")) throw new Error("Prepare Payroll permission is required to submit.");
   const companyId = requireCompany(ctx);
-  const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId } });
+  const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null } });
   if (!period || !canSubmitPayroll(period.status, period.needsRecalc)) {
     throw new Error(period?.needsRecalc ? "Recalculate after the manual change before submitting." : "Process the payroll before submitting it.");
   }
@@ -404,7 +392,7 @@ export async function decidePayroll(ctx: Ctx, periodId: string, decision: "APPRO
   if (decision === "RETURNED" && !note.trim()) throw new Error("A return for revision needs a note.");
   if (!hasPerm(ctx, "payroll.approve")) throw new Error("Approve Payroll permission is required.");
   const companyId = requireCompany(ctx);
-  const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId } });
+  const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null } });
   if (!period || period.status !== "SUBMITTED") throw new Error("This payroll is not waiting for approval.");
   if (!canApprovePayroll(ctx.userId, period.preparedById)) throw new Error("You cannot approve payroll that you prepared.");
   const route = await prisma.approvalRoute.findUnique({ where: { companyId_subjectId: { companyId, subjectId: period.id } } });
@@ -438,7 +426,7 @@ export async function decidePayroll(ctx: Ctx, periodId: string, decision: "APPRO
 export async function finalizePayroll(ctx: Ctx, periodId: string) {
   if (!hasPerm(ctx, "payroll.finalize")) throw new Error("You do not have permission to finalize payroll.");
   const companyId = requireCompany(ctx);
-  const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId } });
+  const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null } });
   if (!period || period.status !== "APPROVED") throw new Error("Only an approved payroll can be finalized.");
   if (!canApprovePayroll(period.approvedById, period.preparedById)) throw new Error("Finalization is blocked because the approver is not different from the preparer.");
   await prisma.payrollPeriod.update({ where: { id: period.id }, data: { status: "LOCKED" } });
@@ -457,7 +445,7 @@ const slipInclude = { period: true, employee: { include: { user: true, company: 
 export async function publishPayslips(ctx: Ctx, periodId: string) {
   if (!hasPerm(ctx, "payroll.publish")) throw new Error("You do not have permission to publish payslips.");
   const companyId = requireCompany(ctx);
-  const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId } });
+  const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null } });
   if (!period || period.status !== "LOCKED") throw new Error("Publish is available only after the payroll is finalized and locked.");
   if (period.payslipPublished) throw new Error("Payslips for this period are already published.");
   await prisma.payrollPeriod.update({ where: { id: period.id }, data: { payslipPublished: true } });
@@ -472,7 +460,7 @@ export async function resendPayslips(ctx: Ctx, month: string) {
   const companyId = requireCompany(ctx);
   if (!/^\d{4}-\d{2}$/.test(month)) throw new Error("Choose a month.");
   const periods = await prisma.payrollPeriod.findMany({
-    where: { companyId, payslipPublished: true, startDate: { lte: `${month}-31` }, endDate: { gte: `${month}-01` } },
+    where: { companyId, deletedAt: null, payslipPublished: true, startDate: { lte: `${month}-31` }, endDate: { gte: `${month}-01` } },
   });
   if (periods.length === 0) throw new Error("No published payslip covers that month.");
   const items = await prisma.payrollItem.findMany({ where: { periodId: { in: periods.map((period) => period.id) } }, include: slipInclude });
@@ -515,7 +503,7 @@ function mailSummary(counts: { sent: number; logged: number; failed: number; ski
 
 export async function recordAdjustment(ctx: Ctx, input: { periodId: string; employeeId: string; name: string; kind: "EARNING" | "DEDUCTION" | "INCENTIVE"; amount: number; reason: string }) {
   const companyId = requireCompany(ctx);
-  const period = await prisma.payrollPeriod.findFirst({ where: { id: input.periodId, companyId } });
+  const period = await prisma.payrollPeriod.findFirst({ where: { id: input.periodId, companyId, deletedAt: null } });
   if (!period) throw new Error("Payroll period not found.");
   if (!["DRAFT", "PROCESSED", "NEEDS_REVISION"].includes(period.status)) {
     throw new Error("A locked or submitted payroll cannot be edited. Open a controlled adjustment period.");
@@ -558,7 +546,7 @@ export async function addAdjustment(ctx: Ctx, input: { periodId: string; employe
 export async function openAdjustmentPeriod(ctx: Ctx, periodId: string) {
   if (!hasPerm(ctx, "payroll.prepare")) throw new Error("Prepare Payroll permission is required.");
   const companyId = requireCompany(ctx);
-  const source = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId, status: "LOCKED" } });
+  const source = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null, status: "LOCKED" } });
   if (!source) throw new Error("A controlled adjustment can be opened only from a locked payroll.");
   const created = await prisma.payrollPeriod.create({
     data: {
@@ -580,7 +568,7 @@ export async function simulationBaseline(ctx: Ctx, employeeId: string, periodId:
   if (!hasPerm(ctx, "payroll.simulate")) throw new Error("Salary simulation permission is required.");
   const companyId = requireCompany(ctx);
   const employee = await prisma.employee.findFirst({ where: { id: employeeId, companyId }, select: employeeSelect });
-  const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId } });
+  const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null } });
   if (!employee || !period) throw new Error("Choose an employee and a payroll period.");
   const company = await prisma.company.findUniqueOrThrow({ where: { id: companyId } });
   const setting = await prisma.companyStatutorySetting.findUnique({ where: { companyId } });
@@ -590,7 +578,7 @@ export async function simulationBaseline(ctx: Ctx, employeeId: string, periodId:
   const holidays = new Set((await prisma.holiday.findMany({ where: { companyId } })).map((row) => row.date));
   const factor = employmentFactor({ prorate: company.prorateSalary, periodStart: period.startDate, periodEnd: period.endDate, joinDate: employee.joinDate, lastWorkingDay: employee.lastWorkingDay });
   if (factor == null) return { ok: false as const, blocked: "This employee was not employed in that period. The simulation was not calculated." };
-  const employeeLevel = (await levelByEmployee(companyId, [employee], period.startDate)).get(employee.id) || null;
+  const employeeLevel = (await levelByEmployee(companyId, [employee])).get(employee.id) || null
   const applicable = period.kind === "ADJUSTMENT" ? [] : selectedComponents(components, period.endDate, employeeLevel);
   const schedules = await prisma.employeeSchedule.findMany({ where: { employeeId: employee.id } });
   const active = schedules.filter((row) => row.shiftId && row.effectiveStart <= period.startDate && (!row.effectiveEnd || row.effectiveEnd >= period.startDate));

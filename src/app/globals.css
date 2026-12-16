@@ -246,6 +246,19 @@ tbody tr:last-child td { border-bottom: 0; }
 .banner.ok { background: #e7f7ef; color: #0f7a4e; }
   .banner.error { background: #fdecec; color: #b42318; }
 .banner.warn { background: #fff4df; color: #8a5a00; }
+.schedule-indicator-wrap { grid-column: 1 / -1; }
+.schedule-indicator { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 0; }
+.schedule-indicator > span { display: inline-flex; align-items: center; gap: 8px; }
+.schedule-link { border: 0; background: transparent; color: inherit; font: inherit; font-weight: 800; cursor: pointer; white-space: nowrap; text-decoration: underline; }
+.history-line { margin: 0; }
+.history-line + .history-line { margin-top: 4px; }
+.schedule-mark { width: 18px; height: 18px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: #f5c16c; color: #6b4300; font-size: 12px; font-weight: 800; flex: none; }
+.schedule-layer { position: fixed; inset: 0; z-index: 40; background: rgba(20, 32, 36, 0.28); display: flex; justify-content: center; align-items: flex-start; padding: 72px 16px; overflow: auto; }
+.schedule-dialog { width: min(720px, 100%); }
+.schedule-dialog h2 { margin: 0 0 12px; font-size: 18px; }
+.schedule-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 14px; }
+.schedule-actions form { margin: 0; }
+.row-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .badge { display: inline-flex; align-items: center; border-radius: 999px; padding: 3px 9px; background: var(--soft); color: #334155; font-size: 12px; font-weight: 800; }
 .badge.ok { background: #e5f7ee; color: #0f7a4e; }
 .badge.warn { background: #fff4df; color: #9a6700; }
@@ -647,6 +660,11 @@ a.record { text-decoration: none; color: inherit; }
 .pay-table .pay-detail td { white-space: normal; }
 .pay-toggle { display: inline-flex; align-items: center; gap: 8px; border: 0; background: transparent; padding: 0; font: inherit; font-weight: 700; color: inherit; cursor: pointer; }
 .pay-chev { width: 7px; height: 7px; border-right: 1.8px solid currentColor; border-bottom: 1.8px solid currentColor; transform: rotate(-45deg); flex: none; }
+.tax-chev { width: 7px; height: 7px; border-right: 1.8px solid currentColor; border-bottom: 1.8px solid currentColor; transform: rotate(45deg); flex: none; }
+.tax-toggle.on .tax-chev { transform: rotate(-135deg); margin-top: 3px; }
+.tax-label { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tax-box { margin: 8px 0 12px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: white; }
+.tax-formula { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 8px 0; padding: 10px 12px; border-radius: 10px; background: #f3fbf9; font-weight: 700; }
 .pay-toggle[aria-expanded="true"] .pay-chev { transform: rotate(45deg); margin-top: -3px; }
 .change-count { padding: 2px 8px; border-radius: 999px; background: #e7f4f2; color: #115e59; font-size: 12px; font-weight: 700; }
 .pay-action { width: 1%; text-align: right; }

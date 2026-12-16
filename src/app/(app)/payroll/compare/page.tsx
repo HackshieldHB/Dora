@@ -8,7 +8,7 @@ export default async function PayComparePage({ searchParams }: { searchParams: P
   const ctx = await requirePerm("payroll.view");
   const params = await searchParams;
   const periods = await prisma.payrollPeriod.findMany({
-    where: { companyId: ctx.companyId || "", status: { in: ["PROCESSED", "SUBMITTED", "APPROVED", "LOCKED"] }, kind: "REGULAR" },
+    where: { companyId: ctx.companyId || "", deletedAt: null, status: { in: ["PROCESSED", "SUBMITTED", "APPROVED", "LOCKED"] }, kind: "REGULAR" },
     orderBy: { startDate: "desc" },
   });
   const selected = periods.find((period) => period.id === params.period) || periods[0];

@@ -346,11 +346,11 @@ export async function postClaim(ctx: Ctx, claimId: string, periodId = "") {
   const claim = await prisma.reimbursement.findFirst({ where: { id: claimId, companyId, status: "APPROVED" }, include: { employee: true } });
   if (!claim) throw new Error("That claim is not waiting to be posted.");
   const period = periodId
-    ? await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId, status: { in: ["DRAFT", "PROCESSED"] } } })
+    ? await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null, status: { in: ["DRAFT", "PROCESSED"] } } })
     : await prisma.payrollPeriod.findFirst({
-      where: { companyId, status: { in: ["DRAFT", "PROCESSED"] }, startDate: { lte: claim.expenseDate }, endDate: { gte: claim.expenseDate } },
+      where: { companyId, deletedAt: null, status: { in: ["DRAFT", "PROCESSED"] }, startDate: { lte: claim.expenseDate }, endDate: { gte: claim.expenseDate } },
       orderBy: { startDate: "desc" },
-    }) ?? await prisma.payrollPeriod.findFirst({ where: { companyId, status: { in: ["DRAFT", "PROCESSED"] } }, orderBy: { startDate: "desc" } });
+    }) ?? await prisma.payrollPeriod.findFirst({ where: { companyId, deletedAt: null, status: { in: ["DRAFT", "PROCESSED"] } }, orderBy: { startDate: "desc" } });
   if (!period) throw new Error("There is no draft payroll period to receive this claim.");
   const name = claim.kind === "HEALTH" ? "Health reimbursement" : "Transport reimbursement";
   await recordAdjustment(ctx, { periodId: period.id, employeeId: claim.employeeId, name, kind: "EARNING", amount: claim.amount, reason: `${claim.note} · ${claim.expenseDate}` });

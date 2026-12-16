@@ -19,7 +19,7 @@ export default async function PayrollLoansPage({ searchParams }: { searchParams:
     orderBy: { expenseDate: "desc" },
   });
   const periods = await prisma.payrollPeriod.findMany({
-    where: { companyId: ctx.companyId || "", status: { in: ["DRAFT", "PROCESSED", "NEEDS_REVISION"] }, kind: "REGULAR" },
+    where: { companyId: ctx.companyId || "", deletedAt: null, status: { in: ["DRAFT", "PROCESSED", "NEEDS_REVISION"] }, kind: "REGULAR" },
     orderBy: { startDate: "desc" },
   });
   return (

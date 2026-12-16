@@ -11,7 +11,7 @@ export default async function SalarySimulationPage({ searchParams }: { searchPar
   const companyId = ctx.companyId || "";
   const [employees, periods] = await Promise.all([
     prisma.employee.findMany({ where: { companyId, status: { in: ["ACTIVE", "PENDING OFFBOARDING", "INACTIVE"] } }, orderBy: { fullName: "asc" }, select: { id: true, fullName: true, employeeCode: true } }),
-    prisma.payrollPeriod.findMany({ where: { companyId }, orderBy: { startDate: "desc" }, select: { id: true, name: true } }),
+    prisma.payrollPeriod.findMany({ where: { companyId, deletedAt: null }, orderBy: { startDate: "desc" }, select: { id: true, name: true } }),
   ]);
   let loaded: Awaited<ReturnType<typeof simulationBaseline>> | null = null;
   let error = query.error || "";

@@ -564,6 +564,7 @@ model PayrollPeriod {
   sourcePeriodId   String   @default("")
   needsRecalc      Boolean  @default(false)
   statutoryRuleId  String   @default("")
+  deletedAt        DateTime?
   createdAt        DateTime @default(now())
   items            PayrollItem[]
   adjustments      PayrollAdjustment[]
@@ -576,6 +577,7 @@ model PayrollItem {
   employeeId   String
   employee     Employee      @relation(fields: [employeeId], references: [id])
   breakdown    String
+  taxJson      String        @default("")
   gross        Int           @default(0)
   deduction    Int           @default(0)
   net          Int           @default(0)

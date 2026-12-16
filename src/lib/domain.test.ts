@@ -249,6 +249,13 @@ describe("payroll calculation", () => {
     expect(result.bpjsEmployee).toBe(400_000);
     expect(result.bpjsEmployer).toBe(1_024_000);
     expect(result.pph21).toBe(200_000);
+    expect(result.tax?.detail.method).toBe("MONTHLY_TER");
+    expect(result.tax?.detail.category).toBe("A");
+    expect(result.tax?.detail.rate).toBe(0.02);
+    expect(result.tax?.detail.amount).toBe(200_000);
+    expect(result.tax?.components).toEqual([{ name: "Basic salary", amount: 10_000_000 }]);
+    expect(result.tax?.employee).toBe(200_000);
+    expect(result.tax?.company).toBe(0);
     expect(result.gross).toBe(10_000_000);
     expect(result.deduction).toBe(600_000);
     expect(result.net).toBe(9_400_000);
@@ -278,6 +285,9 @@ describe("payroll calculation", () => {
     });
     expect(withIncentive.lines.filter((line) => line.kind === "INCENTIVE")).toEqual([{ name: "Insentif", kind: "INCENTIVE", amount: 200_000 }]);
     expect(withIncentive.gross).toBe(10_200_000);
+    expect(withIncentive.tax?.components.map((row) => row.name)).toEqual(["Basic salary", "Insentif"]);
+    expect(withIncentive.tax?.detail.gross).toBe(10_200_000);
+    expect(withIncentive.tax?.detail.amount).toBe(withIncentive.pph21);
     expect(withIncentive.bpjsEmployee).toBe(result.bpjsEmployee);
     expect(withIncentive.net).toBe(withIncentive.gross - withIncentive.deduction);
     expect(fullPayrollColumn({ name: "Insentif Client", kind: "INCENTIVE" })).toBe("A21");
@@ -309,6 +319,9 @@ describe("payroll calculation", () => {
       companyTaxPercent: 100,
     });
     expect(shared.pph21).toBe(200_000);
+    expect(shared.tax?.employee).toBe(0);
+    expect(shared.tax?.company).toBe(200_000);
+    expect(shared.tax?.detail.amount).toBe(200_000);
     expect(shared.pphEmployee).toBe(0);
     expect(shared.pphCompany).toBe(200_000);
     expect(shared.deduction).toBe(400_000);
@@ -321,6 +334,8 @@ describe("payroll calculation", () => {
     expect(positionIdAsOf("manager", [{ effectiveDate: "2026-12-01", beforeJson: JSON.stringify({ positionId: "staff" }) }], "2026-11-01")).toBe("staff");
     expect(positionIdAsOf("manager", [{ effectiveDate: "2026-12-01", beforeJson: JSON.stringify({ positionId: "staff" }) }], "2026-12-01")).toBe("manager");
     expect(componentApplies({ active: true, scope: "LEVEL", effectiveFrom: "2026-12-01", levelIds: ["manager"], periodEnd: "2026-12-31", employeeLevelId: "manager" })).toBe(true);
+    expect(componentApplies({ active: true, scope: "LEVEL", effectiveFrom: "2026-10-01", levelIds: ["junior", "staff"], periodEnd: "2026-11-30", employeeLevelId: "manager" })).toBe(false);
+    expect(componentApplies({ active: true, scope: "LEVEL", effectiveFrom: "2026-10-01", levelIds: ["manager"], periodEnd: "2026-11-30", employeeLevelId: "senior" })).toBe(false);
     expect(componentApplies({ active: true, scope: "LEVEL", effectiveFrom: "2026-12-01", levelIds: ["manager"], periodEnd: "2026-11-30", employeeLevelId: "manager" })).toBe(false);
     expect(componentApplies({ active: true, scope: "LEVEL", effectiveFrom: "2026-12-01", levelIds: ["manager"], periodEnd: "2026-12-31", employeeLevelId: null })).toBe(false);
     expect(componentApplies({ active: true, scope: "ALL", effectiveFrom: "", levelIds: [], periodEnd: "2026-11-30", employeeLevelId: null })).toBe(true);

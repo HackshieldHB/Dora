@@ -3,6 +3,7 @@ import { audit } from "@/lib/audit";
 import { hasPerm, type Ctx } from "@/lib/context";
 import { addDays, coordinateError, normalizeNpwp, passwordError, rangesOverlap, ruleError, type PasswordPolicy } from "@/lib/domain";
 import { parsePermissions, todayJakarta } from "@/lib/format";
+import { periodChangeAffectsPay, periodRestriction } from "@/lib/payroll-flow";
 import { hashPassword, temporaryPassword } from "@/lib/password";
 import { requireCompany } from "./scope";
 
@@ -428,13 +429,81 @@ export async function saveComponent(ctx: Ctx, input: { id?: string; name: string
   return "Salary component added.";
 }
 
+const PERIOD_KINDS = new Set(["REGULAR", "THR", "BONUS", "ADJUSTMENT"]);
+const PERIOD_BLOCKED = "This payroll period cannot be changed or deleted because it is in approval or its payroll data is finalized.";
+const PERIOD_IMPACT = "Changing the period details will affect the payroll result. Process the payroll again after the change is saved.";
+const LOAN_LINE = "Employee loan installment";
+
+function periodInput(input: { name: string; kind: string; startDate: string; endDate: string; cutoffDate: string; payDate: string }, currentKind = "") {
+  const name = input.name.trim();
+  const kind = input.kind || "REGULAR";
+  if (!name || !input.startDate || !input.endDate || input.endDate < input.startDate) throw new Error("A period needs a name and a valid date range.");
+  if (!PERIOD_KINDS.has(kind) || (kind === "ADJUSTMENT" && currentKind !== "ADJUSTMENT")) throw new Error("Choose a period kind the system supports.");
+  return { name, kind, startDate: input.startDate, endDate: input.endDate, cutoffDate: input.cutoffDate, payDate: input.payDate };
+}
+
+function periodSnapshot(period: { id: string; name: string; kind: string; startDate: string; endDate: string; cutoffDate: string; payDate: string; status: string }) {
+  return `${period.id} | ${period.name} | ${period.kind} | ${period.startDate}..${period.endDate} | cutoff ${period.cutoffDate} | pay ${period.payDate} | ${period.status}`;
+}
+
 export async function savePeriod(ctx: Ctx, input: { name: string; kind: string; startDate: string; endDate: string; cutoffDate: string; payDate: string }) {
   if (!hasPerm(ctx, "payroll.prepare")) throw new Error("Prepare Payroll permission is required.");
   const companyId = requireCompany(ctx);
-  if (!input.name || input.endDate < input.startDate) throw new Error("A period needs a name and a valid date range.");
-  const period = await prisma.payrollPeriod.create({ data: { companyId, ...input } });
-  await audit(ctx, "payroll.period", "PayrollPeriod", period.id, input.name);
+  const data = periodInput(input);
+  const period = await prisma.payrollPeriod.create({ data: { companyId, ...data } });
+  await audit(ctx, "payroll.period", "PayrollPeriod", period.id, `Create | ${periodSnapshot(period)}`);
   return period.id;
+}
+
+export async function updatePeriod(ctx: Ctx, input: { id: string; name: string; kind: string; startDate: string; endDate: string; cutoffDate: string; payDate: string; confirmImpact: boolean }) {
+  if (!hasPerm(ctx, "payroll.prepare")) throw new Error("Prepare Payroll permission is required.");
+  const companyId = requireCompany(ctx);
+  const period = await prisma.payrollPeriod.findFirst({ where: { id: input.id, companyId, deletedAt: null } });
+  if (!period) throw new Error("Payroll period not found.");
+  if (periodRestriction(period.status, period.payslipPublished)) throw new Error(PERIOD_BLOCKED);
+  const data = periodInput(input, period.kind);
+  const affects = periodChangeAffectsPay(period, data);
+  const [items, installments, settled] = await Promise.all([
+    prisma.payrollItem.count({ where: { periodId: period.id } }),
+    prisma.loanInstallment.count({ where: { periodId: period.id, settled: false } }),
+    prisma.loanInstallment.count({ where: { periodId: period.id, settled: true } }),
+  ]);
+  if (settled) throw new Error(PERIOD_BLOCKED);
+  const worked = period.status !== "DRAFT" || items > 0 || installments > 0;
+  if (affects && worked && !input.confirmImpact) throw new Error(PERIOD_IMPACT);
+  const before = periodSnapshot(period);
+  await prisma.$transaction(async (tx) => {
+    await tx.payrollPeriod.update({ where: { id: period.id }, data: affects && worked ? { ...data, status: "DRAFT", needsRecalc: false, warningNote: "" } : data });
+    if (!affects || !worked) return;
+    await tx.payrollItem.deleteMany({ where: { periodId: period.id } });
+    await tx.payrollAdjustment.deleteMany({ where: { periodId: period.id, name: LOAN_LINE } });
+    await tx.loanInstallment.deleteMany({ where: { periodId: period.id, settled: false } });
+    await tx.overtimeRequest.updateMany({ where: { companyId, payrollPeriodId: period.id }, data: { payrollPeriodId: "" } });
+  });
+  const after = { ...period, ...data, status: affects && worked ? "DRAFT" : period.status };
+  await audit(ctx, "payroll.period.update", "PayrollPeriod", period.id, `Update | ${before} => ${periodSnapshot(after)}`);
+}
+
+export async function deletePeriod(ctx: Ctx, id: string, confirmed: boolean) {
+  if (!hasPerm(ctx, "payroll.prepare")) throw new Error("Prepare Payroll permission is required.");
+  if (!confirmed) throw new Error("Confirm the deletion before removing this payroll period.");
+  const companyId = requireCompany(ctx);
+  const period = await prisma.payrollPeriod.findFirst({ where: { id, companyId, deletedAt: null } });
+  if (!period) throw new Error("Payroll period not found.");
+  if (periodRestriction(period.status, period.payslipPublished)) throw new Error(PERIOD_BLOCKED);
+  const settled = await prisma.loanInstallment.count({ where: { periodId: period.id, settled: true } });
+  if (settled) throw new Error(PERIOD_BLOCKED);
+  const before = periodSnapshot(period);
+  await prisma.$transaction(async (tx) => {
+    await tx.overtimeRequest.updateMany({ where: { companyId, payrollPeriodId: period.id }, data: { payrollPeriodId: "" } });
+    await tx.loanInstallment.deleteMany({ where: { periodId: period.id, settled: false } });
+    await tx.reimbursement.updateMany({ where: { companyId, periodId: period.id, status: "POSTED" }, data: { status: "APPROVED", periodId: "" } });
+    await tx.payrollItem.deleteMany({ where: { periodId: period.id } });
+    await tx.payrollAdjustment.deleteMany({ where: { periodId: period.id } });
+    await tx.approvalTask.updateMany({ where: { companyId, module: "PAYROLL", subjectId: period.id, status: "PENDING" }, data: { status: "DONE" } });
+    await tx.payrollPeriod.update({ where: { id: period.id }, data: { deletedAt: new Date() } });
+  });
+  await audit(ctx, "payroll.period.delete", "PayrollPeriod", period.id, `Delete | ${before}`);
 }
 
 export async function saveExtra(ctx: Ctx, input: { employeeId: string; year: number; kind: string; mode: string; amount: number }) {

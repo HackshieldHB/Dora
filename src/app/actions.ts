@@ -3,7 +3,7 @@
 import { assertPerm, getCtx, isNextRedirect, requireUser } from "@/lib/context";
 import { checked, chosen, decimal, integer, text } from "@/lib/format";
 import { act } from "@/server/flash";
-import { changeOwnPassword, checkRegulatoryUpdate, createTenant, decideStatutoryRule, deleteAssignment, deletePositionLevel, deleteShift, replaceTemporaryPassword, resetPassword, saveAssignment, saveAttendancePolicy, saveBranch, saveCompanyProfile, saveComponent, saveDelegation, saveDepartment, saveExtra, saveHoliday, saveLeaveType, saveLocation, saveOvertimePolicy, savePeriod, savePlatformRule, savePosition, savePositionLevel, saveRole, saveSecurity, saveShift, saveStatutoryChoice, saveUser, setRoleActive } from "@/server/admin";
+import { changeOwnPassword, checkRegulatoryUpdate, createTenant, decideStatutoryRule, deleteAssignment, deletePositionLevel, deleteShift, replaceTemporaryPassword, resetPassword, saveAssignment, saveAttendancePolicy, saveBranch, saveCompanyProfile, saveComponent, saveDelegation, saveDepartment, saveExtra, saveHoliday, saveLeaveType, saveLocation, saveOvertimePolicy, savePeriod, updatePeriod, deletePeriod, savePlatformRule, savePosition, savePositionLevel, saveRole, saveSecurity, saveShift, saveStatutoryChoice, saveUser, setRoleActive } from "@/server/admin";
 import { activateEmployee, addDocument, addOwnDocument, cancelScheduledEmployment, changeEmployment, decideContract, decideProfileChange, inviteEmployee, offboardEmployee, saveDraft, saveEmployeeEdit, setPayslipPin, updateOwnProfile } from "@/server/people";
 import { applyEmployeeImport, cancelEmployeeImport, stageEmployeeImport } from "@/server/import";
 import { redirect } from "next/navigation";
@@ -345,9 +345,23 @@ export async function overtimePolicyAction(formData: FormData) {
 }
 
 export async function periodAction(formData: FormData) {
+  const id = text(formData.get("id"));
   await act("/payroll/periods", async () => {
-    await savePeriod(await assertPerm("payroll.prepare"), { name: text(formData.get("name")), kind: text(formData.get("kind")) || "REGULAR", startDate: text(formData.get("startDate")), endDate: text(formData.get("endDate")), cutoffDate: text(formData.get("cutoffDate")), payDate: text(formData.get("payDate")) });
+    const input = { name: text(formData.get("name")), kind: text(formData.get("kind")) || "REGULAR", startDate: text(formData.get("startDate")), endDate: text(formData.get("endDate")), cutoffDate: text(formData.get("cutoffDate")), payDate: text(formData.get("payDate")) };
+    const ctx = await assertPerm("payroll.prepare");
+    if (id) {
+      await updatePeriod(ctx, { id, ...input, confirmImpact: text(formData.get("confirmImpact")) === "yes" });
+      return "Payroll period changes were saved.";
+    }
+    await savePeriod(ctx, input);
     return "Payroll period created.";
+  });
+}
+
+export async function deletePeriodAction(formData: FormData) {
+  await act("/payroll/periods", async () => {
+    await deletePeriod(await assertPerm("payroll.prepare"), text(formData.get("id")), text(formData.get("confirm")) === "yes");
+    return "Payroll period deleted.";
   });
 }
 

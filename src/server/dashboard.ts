@@ -165,7 +165,7 @@ export async function loadDashboard(ctx: Ctx, filters: DashFilters) {
     cards.push({ id: "overtime_summary", title: t("Overtime pending"), value: String(pending), hint: t("Inside the current scope"), href: "/overtime/requests?status=PENDING" });
   }
   const payrollPeriods = widgets.some((widget) => ["payroll_period", "payroll_summary", "processing_tasks", "pending_payroll"].includes(widget))
-    ? await prisma.payrollPeriod.findMany({ where: { companyId: ctx.companyId ?? "__none__" }, orderBy: { startDate: "desc" } })
+    ? await prisma.payrollPeriod.findMany({ where: { companyId: ctx.companyId ?? "__none__", deletedAt: null }, orderBy: { startDate: "desc" } })
     : [];
   const payrollPeriod = payrollPeriods.find((period) => period.id === filters.periodId)
     || currentPayrollPeriod(payrollPeriods, today)

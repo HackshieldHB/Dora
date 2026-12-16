@@ -10,6 +10,6 @@ export async function usersWithPermission(companyId: string, permission: string)
 
 export async function lockedPeriodForDate(companyId: string, workDate: string) {
   return prisma.payrollPeriod.findFirst({
-    where: { companyId, status: "LOCKED", startDate: { lte: workDate }, endDate: { gte: workDate } },
+    where: { companyId, deletedAt: null, status: "LOCKED", startDate: { lte: workDate }, endDate: { gte: workDate } },
   });
 }

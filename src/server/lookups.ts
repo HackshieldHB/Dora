@@ -10,7 +10,7 @@ export async function lookups(companyId: string) {
     prisma.shift.findMany({ where: { companyId }, orderBy: { name: "asc" } }),
     prisma.role.findMany({ where: { companyId }, orderBy: { name: "asc" } }),
     prisma.leaveType.findMany({ where: { companyId }, orderBy: { name: "asc" } }),
-    prisma.payrollPeriod.findMany({ where: { companyId }, orderBy: { startDate: "desc" } }),
+    prisma.payrollPeriod.findMany({ where: { companyId, deletedAt: null }, orderBy: { startDate: "desc" } }),
     prisma.positionLevel.findMany({ where: { companyId }, orderBy: { rank: "asc" } }),
   ]);
   return { branches, locations, departments, positions, employees, shifts, roles, leaveTypes, periods, levels };

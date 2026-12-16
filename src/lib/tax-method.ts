@@ -172,19 +172,25 @@ export function positionCost(grossYear: number, months: number): number {
   return Math.min(Math.round(grossYear * 0.05), 500_000 * Math.max(months, 1));
 }
 
-function progressiveAnnualTax(taxable: number, brackets: { upTo: number | null; rate: number }[]): number {
-  if (taxable <= 0) return 0;
+export type TaxSpan = { rate: number; base: number; tax: number };
+
+export function progressiveSpans(taxable: number, brackets: { upTo: number | null; rate: number }[]): TaxSpan[] {
+  if (taxable <= 0) return [];
+  const spans: TaxSpan[] = [];
   let remaining = taxable;
   let previous = 0;
-  let tax = 0;
   for (const bracket of brackets) {
-    const spanWidth = bracket.upTo == null ? remaining : Math.max(0, Math.min(remaining, bracket.upTo - previous));
-    tax += spanWidth * bracket.rate;
-    remaining -= spanWidth;
+    const base = bracket.upTo == null ? remaining : Math.max(0, Math.min(remaining, bracket.upTo - previous));
+    if (base > 0) spans.push({ rate: bracket.rate, base, tax: base * bracket.rate });
+    remaining -= base;
     previous = bracket.upTo ?? previous;
     if (remaining <= 0) break;
   }
-  return tax;
+  return spans;
+}
+
+function progressiveAnnualTax(taxable: number, brackets: { upTo: number | null; rate: number }[]): number {
+  return progressiveSpans(taxable, brackets).reduce((sum, span) => sum + span.tax, 0);
 }
 
 export function lastMonthPph21(input: {
@@ -197,8 +203,47 @@ export function lastMonthPph21(input: {
 }) {
   const jabatan = positionCost(input.grossYear, input.months);
   const pkp = Math.max(0, input.grossYear - jabatan - input.pensionYear - input.ptkp);
+  const spans = progressiveSpans(pkp, input.brackets);
   const annual = Math.round(progressiveAnnualTax(pkp, input.brackets));
-  return { jabatan, pkp, annual, pph21: annual - input.priorPph };
+  return { jabatan, pkp, annual, pph21: annual - input.priorPph, spans };
+}
+
+export type Pph21Detail = {
+  method: "MONTHLY_TER" | "LAST_TAX_MONTH" | "NOT_CALCULATED";
+  category: string;
+  rate: number | null;
+  gross: number;
+  storedGross: number;
+  storedScope: "" | "month" | "year";
+  fullTax: number;
+  amount: number;
+  alreadyWithheld: number;
+  positionCost: number;
+  pension: number;
+  ptkp: number;
+  taxableIncome: number;
+  annualTax: number;
+  brackets: TaxSpan[];
+};
+
+function emptyDetail(earnings: number, amount = 0): Pph21Detail {
+  return {
+    method: "NOT_CALCULATED",
+    category: "",
+    rate: null,
+    gross: earnings,
+    storedGross: 0,
+    storedScope: "",
+    fullTax: amount,
+    amount,
+    alreadyWithheld: 0,
+    positionCost: 0,
+    pension: 0,
+    ptkp: 0,
+    taxableIncome: 0,
+    annualTax: 0,
+    brackets: [],
+  };
 }
 
 export function withholdPph21(input: {
@@ -219,29 +264,30 @@ export function withholdPph21(input: {
   sameMonthGross?: number;
   sameMonthPph?: number;
   sameMonthKnown?: boolean;
-}): { amount: number; warnings: string[] } {
+}): { amount: number; warnings: string[]; detail: Pph21Detail } {
   const warnings: string[] = [];
   const employment = input.employmentType || "PERMANENT";
   if (!EMPLOYEES.has(employment)) {
     warnings.push("PPh 21 was not calculated. This person is outside the supported employee categories, so the permanent-employee method was not used.");
-    return { amount: 0, warnings };
+    return { amount: 0, warnings, detail: emptyDetail(input.earnings) };
   }
   const category = terCategory(input.ptkpStatus);
   const ptkp = input.ptkpAnnual[input.ptkpStatus];
   if (!category || ptkp == null) {
     warnings.push(`PTKP status ${input.ptkpStatus} is not in the active platform rule, so PPh 21 was not calculated.`);
-    return { amount: 0, warnings };
+    return { amount: 0, warnings, detail: emptyDetail(input.earnings) };
   }
   const last = Boolean(input.periodEnd && input.periodStart && isLastTaxMonth(input.periodEnd, input.periodStart, input.lastWorkingDay || ""));
   const extra = input.kind === "THR" || input.kind === "BONUS";
   if (extra && !input.sameMonthKnown) {
     warnings.push("THR or bonus was not taxed on its own. Monthly TER uses the combined gross of that tax month, and the regular payroll for that month is not recorded.");
-    return { amount: 0, warnings };
+    return { amount: 0, warnings, detail: emptyDetail(input.earnings) };
   }
   if (last && input.kind === "REGULAR") {
     const months = (input.priorMonths ?? 0) + 1;
+    const grossYear = (input.priorGross ?? 0) + input.earnings;
     const settled = lastMonthPph21({
-      grossYear: (input.priorGross ?? 0) + input.earnings,
+      grossYear,
       months,
       pensionYear: (input.priorPension ?? 0) + input.pensionThisPeriod,
       ptkp,
@@ -249,24 +295,90 @@ export function withholdPph21(input: {
       brackets: input.brackets,
     });
     warnings.push("PPh 21 method: last tax month. Earlier months without a stored payroll are not estimated.");
-    return { amount: settled.pph21, warnings };
+    return {
+      amount: settled.pph21,
+      warnings,
+      detail: {
+        method: "LAST_TAX_MONTH",
+        category,
+        rate: null,
+        gross: grossYear,
+        storedGross: input.priorGross ?? 0,
+        storedScope: (input.priorGross ?? 0) > 0 ? "year" : "",
+        fullTax: settled.annual,
+        amount: settled.pph21,
+        alreadyWithheld: input.priorPph ?? 0,
+        positionCost: settled.jabatan,
+        pension: (input.priorPension ?? 0) + input.pensionThisPeriod,
+        ptkp,
+        taxableIncome: settled.pkp,
+        annualTax: settled.annual,
+        brackets: settled.spans,
+      },
+    };
   }
   if (last && extra) {
     const months = (input.priorMonths ?? 0) + 1;
+    const storedGross = (input.priorGross ?? 0) + (input.sameMonthGross ?? 0);
+    const grossYear = storedGross + input.earnings;
+    const alreadyWithheld = (input.priorPph ?? 0) + (input.sameMonthPph ?? 0);
     const settled = lastMonthPph21({
-      grossYear: (input.priorGross ?? 0) + (input.sameMonthGross ?? 0) + input.earnings,
+      grossYear,
       months,
       pensionYear: (input.priorPension ?? 0) + input.pensionThisPeriod,
       ptkp,
-      priorPph: (input.priorPph ?? 0) + (input.sameMonthPph ?? 0),
+      priorPph: alreadyWithheld,
       brackets: input.brackets,
     });
     warnings.push("PPh 21 method: last tax month. THR or bonus is included in the annual settlement for that month.");
-    return { amount: settled.pph21, warnings };
+    return {
+      amount: settled.pph21,
+      warnings,
+      detail: {
+        method: "LAST_TAX_MONTH",
+        category,
+        rate: null,
+        gross: grossYear,
+        storedGross,
+        storedScope: storedGross > 0 ? "year" : "",
+        fullTax: settled.annual,
+        amount: settled.pph21,
+        alreadyWithheld,
+        positionCost: settled.jabatan,
+        pension: (input.priorPension ?? 0) + input.pensionThisPeriod,
+        ptkp,
+        taxableIncome: settled.pkp,
+        annualTax: settled.annual,
+        brackets: settled.spans,
+      },
+    };
   }
-  const gross = extra ? (input.sameMonthGross ?? 0) + input.earnings : input.earnings;
-  const full = Math.round(gross * monthlyTerRate(category, gross));
-  const amount = extra ? full - (input.sameMonthPph ?? 0) : full;
+  const storedGross = extra ? (input.sameMonthGross ?? 0) : 0;
+  const gross = storedGross + input.earnings;
+  const rate = monthlyTerRate(category, gross);
+  const full = Math.round(gross * rate);
+  const alreadyWithheld = extra ? (input.sameMonthPph ?? 0) : 0;
+  const amount = full - alreadyWithheld;
   warnings.push(`PPh 21 method: monthly TER ${category}.`);
-  return { amount, warnings };
+  return {
+    amount,
+    warnings,
+    detail: {
+      method: "MONTHLY_TER",
+      category,
+      rate,
+      gross,
+      storedGross,
+      storedScope: storedGross > 0 ? "month" : "",
+      fullTax: full,
+      amount,
+      alreadyWithheld,
+      positionCost: 0,
+      pension: 0,
+      ptkp,
+      taxableIncome: gross,
+      annualTax: 0,
+      brackets: [],
+    },
+  };
 }

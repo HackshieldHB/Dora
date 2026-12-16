@@ -737,9 +737,9 @@ export async function decideOvertime(ctx: Ctx, requestId: string, decision: "APP
       : null;
     if (policy && policy.mealAllowance > 0 && !posted) {
       const period = await prisma.payrollPeriod.findFirst({
-        where: { companyId, status: { in: ["DRAFT", "PROCESSED"] }, startDate: { lte: request.workDate }, endDate: { gte: request.workDate } },
+        where: { companyId, deletedAt: null, status: { in: ["DRAFT", "PROCESSED"] }, startDate: { lte: request.workDate }, endDate: { gte: request.workDate } },
         orderBy: { startDate: "desc" },
-      }) ?? await prisma.payrollPeriod.findFirst({ where: { companyId, status: { in: ["DRAFT", "PROCESSED"] } }, orderBy: { startDate: "desc" } });
+      }) ?? await prisma.payrollPeriod.findFirst({ where: { companyId, deletedAt: null, status: { in: ["DRAFT", "PROCESSED"] } }, orderBy: { startDate: "desc" } });
       if (period) {
         await recordAdjustment(ctx, {
           periodId: period.id,

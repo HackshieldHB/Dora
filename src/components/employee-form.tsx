@@ -1,13 +1,15 @@
+import type { ReactNode } from "react";
 import { Tx, TInput, TTextarea } from "@/components/locale";
 import { lookups } from "@/server/lookups";
 import { EffectiveDateChoice } from "@/components/effective-date";
 import { PlacementFields } from "@/components/placement-fields";
 
-export function EmployeeForm({ action, data, employee, showSalary = false }: { action: (formData: FormData) => Promise<void>; data: Awaited<ReturnType<typeof lookups>>; employee?: Record<string, string | number | boolean | null>; showSalary?: boolean }) {
+export function EmployeeForm({ action, data, employee, showSalary = false, notice }: { action: (formData: FormData) => Promise<void>; data: Awaited<ReturnType<typeof lookups>>; employee?: Record<string, string | number | boolean | null>; showSalary?: boolean; notice?: ReactNode }) {
   const value = (key: string) => String(employee?.[key] ?? "");
   const yes = (key: string) => employee?.[key] === true || employee?.[key] === "Ya" ? "Ya" : "Tidak";
   return (
     <form action={action} className="card" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(220px,1fr))", gap: 10 }}>
+      {notice}
       {employee?.id ? <TInput type="hidden" name="id" value={String(employee.id)} /> : null}
       <label className="field"><Tx text={"Employee ID"} /><TInput name="employeeCode" defaultValue={value("employeeCode")} required /></label>
       <label className="field"><Tx text={"Full name"} /><TInput name="fullName" defaultValue={value("fullName")} required /></label>
